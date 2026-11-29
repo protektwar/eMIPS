@@ -309,6 +309,16 @@ IMPLIED = {"g": ("i", "m", "a", "f", "d", "zicsr", "zifencei"), "m": ("zmmul",),
            # LF9: Smaia / Ssaia (their CSRs: emips.rvcsr — Smaia brings Ssaia and the
            # indirect CSRs only on a hart with S-mode)
            "smaia": ("zicsr",), "ssaia": ("zicsr",),
+           # LF17: the double-trap extensions (no instructions)
+           "smdbltrp": ("zicsr",), "ssdbltrp": ("zicsr",),
+           # LF18: pointer masking (no instructions; Sspm / Supm name what software sees)
+           "smmpm": ("zicsr",), "smnpm": ("zicsr",), "ssnpm": ("zicsr",),
+           # LF19: Ssqosid (srmcfg), Svrsw60t59b (PTE bits 60:59)
+           "ssqosid": ("zicsr",), "svrsw60t59b": ("zicsr",),
+           # LF20: Smctr / Ssctr (S-mode and the indirect CSRs: priv. ch. 11)
+           "smctr": ("ssctr", "smcsrind", "zicsr"), "ssctr": ("sscsrind", "zicsr"),
+           # LF21: BF16 (Zfbfmin needs F; Zvfbfmin Zve32f; Zvfbfwma both)
+           "zfbfmin": ("f",), "zvfbfmin": ("zve32f",), "zvfbfwma": ("zvfbfmin", "zfbfmin"),
            # LF10 (33.1 / 33.2: Zicfiss depends on Zimop; binutils 2.45's)
            "zicfilp": ("zicsr",), "zicfiss": ("zimop", "zicsr"),
            **{f"zvl{1 << k}b": (f"zvl{1 << (k - 1)}b",) for k in range(6, 17)}}

@@ -1196,6 +1196,69 @@ def _ffma(spec: tuple[bool, bool, bool], wide: bool = False):
     return ex
 
 
+def _bf16_check(m: "RVMachine", i: "RV", vu: VectorUnit, ext: str) -> None:
+    """The BF16 vector instructions (Zvfbfmin / Zvfbfwma; Spike's checks):
+    FS on, frm not reserved, SEW = 16, single precision available."""
+    _require_fp(m, i)
+    _frm(m, i)
+    require(m, i, ext in m.extensions and vu.sew == 16 and 32 in vu.fp)
+
+
+def _bf16_wcvt(m, i, pc):
+    """VFWCVTBF16.F.F.V (Zvfbfmin): each BF16 element of vs2 widened to
+    binary32 — exact."""
+    vu = require_vector(m, i, True)
+    _wide_check(m, i, vu, False)
+    _bf16_check(m, i, vu, "zvfbfmin")
+    flags: set[str] = set()
+    res = []
+    for k in _body(vu, i):
+        v, fl = F.convert(vu.get(i.f["vs2"], k, 2), F.BF16, F.S, F.RN, nan2008=True)
+        flags |= fl
+        res.append((k, _canon(v, F.S)))
+    for k, v in res:
+        vu.put(i.f["vd"], k, 4, v)
+    RF.accrue(m, flags)
+
+
+def _bf16_ncvt(m, i, pc):
+    """VFNCVTBF16.F.F.W (Zvfbfmin): each binary32 element of vs2 rounded
+    (frm) to BF16."""
+    vu = require_vector(m, i, True)
+    _narrow_check(m, i, vu)
+    _bf16_check(m, i, vu, "zvfbfmin")
+    rm = _frm(m, i)
+    flags: set[str] = set()
+    res = []
+    for k in _body(vu, i):
+        v, fl = F.convert(vu.get(i.f["vs2"], k, 4), F.S, F.BF16, rm, nan2008=True)
+        flags |= fl
+        res.append((k, _canon(v, F.BF16)))
+    for k, v in res:
+        vu.put(i.f["vd"], k, 2, v)
+    RF.accrue(m, flags)
+
+
+def _bf16_wmacc(m, i, pc):
+    """VFWMACCBF16.VV / .VF (Zvfbfwma): vd = vs1 (or f[rs1]) * vs2 + vd, the
+    BF16 operands widened to binary32 first (exactly: their product fits
+    binary32's precision), one rounding (frm)."""
+    vu = require_vector(m, i, True)
+    _wide_check(m, i, vu, False)
+    _bf16_check(m, i, vu, "zvfbfwma")
+    rm = _frm(m, i)
+    b = _fb(m, vu, i, F.BF16, 2)
+    flags: set[str] = set()
+    for k in _body(vu, i):
+        x, f1 = F.convert(b(k), F.BF16, F.S, rm, nan2008=True)
+        y, f2 = F.convert(vu.get(i.f["vs2"], k, 2), F.BF16, F.S, rm, nan2008=True)
+        v, fl = RF.fma(x, y, vu.get(i.f["vd"], k, 4), F.S, rm, neg_product=False,
+                       neg_addend=False)
+        flags |= f1 | f2 | fl
+        vu.put(i.f["vd"], k, 4, _canon(v, F.S))
+    RF.accrue(m, flags)
+
+
 #: widening FP adds / subtracts / multiplies (30.13.3 / 30.13.5)
 FWIDEN = {"vfwadd": "add", "vfwsub": "sub", "vfwmul": "mul"}
 
@@ -2136,6 +2199,8 @@ def executors() -> dict[str, Callable]:
                        ("vfwmsac", FMA["vfmsac"]), ("vfwnmsac", FMA["vfnmsac"])):
         for form in ("vv", "vf"):
             ex[f"{name}.{form}"] = _ffma(spec, wide=True)
+    ex.update({"vfwcvtbf16.f.f.v": _bf16_wcvt, "vfncvtbf16.f.f.w": _bf16_ncvt,
+               "vfwmaccbf16.vv": _bf16_wmacc, "vfwmaccbf16.vf": _bf16_wmacc})   # (LF21)
     for name, op in FWIDEN.items():
         for form in ("vv", "vf"):
             ex[f"{name}.{form}"] = _fwiden(op, False)

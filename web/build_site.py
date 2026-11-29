@@ -7,7 +7,9 @@ browser at ``run/``.
 ``bridge.py``), ``emips.zip`` (eMIPS without its Qt window, for Pyodide),
 the window's examples and ``programs.json``: the examples, the guide's labs
 and its other programs (assembly only: no C compiler in a browser), each
-with the files its ``# eMIPS:`` line names (a lab's disk image, its files).
+with the files its ``# eMIPS:`` line names (a lab's disk image, its files),
+and ``i18n/``: the window's translations (``emips/gui/translations/*.ts``,
+which hold the page's strings too) with ``languages.json``.
 """
 
 from __future__ import annotations
@@ -25,6 +27,37 @@ GUIDE = ROOT / "docs" / "guide"
 PAGE = ("index.html", "app.js", "worker.js", "app.css", "bridge.py")
 #: what the browser runs: eMIPS without its window (the window needs Qt)
 SKIP = ("emips/gui/", "emips/image.py")
+TRANSLATIONS = ROOT / "emips" / "gui" / "translations"
+#: a language's own name (the page's Language box; the window asks Qt); others: the code
+NATIVE = {"ro": "Română", "de": "Deutsch", "fr": "Français", "es": "Español",
+          "it": "Italiano", "pt": "Português", "pt_BR": "Português (Brasil)",
+          "nl": "Nederlands", "pl": "Polski", "cs": "Čeština", "hu": "Magyar",
+          "sv": "Svenska", "da": "Dansk", "fi": "Suomi", "nb": "Norsk bokmål",
+          "el": "Ελληνικά", "tr": "Türkçe", "ru": "Русский", "uk": "Українська",
+          "bg": "Български", "sr": "Српски", "hr": "Hrvatski", "ja": "日本語",
+          "zh_CN": "简体中文", "zh_TW": "繁體中文", "ko": "한국어", "ar": "العربية",
+          "he": "עברית", "hi": "हिन्दी", "id": "Bahasa Indonesia", "vi": "Tiếng Việt"}
+
+
+def version() -> str:
+    """emips.__version__, read from the source (no import)."""
+    text = (ROOT / "emips" / "__init__.py").read_text(encoding="utf-8")
+    return re.search(r'^__version__ = "([^"]+)"', text, re.M).group(1)
+
+
+def translations(run: Path) -> list[dict]:
+    """The translations into ``run/i18n/`` and ``languages.json`` (``[{code, name}]``,
+    by code); none: an empty list (the page shows no Language box)."""
+    out = []
+    i18n = run / "i18n"
+    i18n.mkdir()
+    for ts in sorted(TRANSLATIONS.glob("emips_*.ts")):
+        code = ts.stem.split("_", 1)[1]
+        shutil.copy2(ts, i18n / ts.name)
+        out.append({"code": code, "name": NATIVE.get(code, code)})
+    (i18n / "languages.json").write_text(json.dumps(out, ensure_ascii=False, indent=1),
+                                         encoding="utf-8")
+    return out
 
 
 def companions(path: Path, base: Path = GUIDE) -> list[str]:
@@ -213,17 +246,23 @@ def main(out: str, counter: str | None = None) -> None:
     run.mkdir()
     for name in PAGE:
         shutil.copy2(ROOT / "web" / name, run / name)
+    page = run / "index.html"                   # (the version, shown before Python starts)
+    page.write_text(page.read_text(encoding="utf-8").replace(
+        '<span id="version" class="version" title="The eMIPS version this page runs"></span>',
+        f'<span id="version" class="version" title="The eMIPS version this page runs">'
+        f'v{version()}</span>'), encoding="utf-8")
     with zipfile.ZipFile(run / "emips.zip", "w", zipfile.ZIP_DEFLATED) as z:
         for p in sorted((ROOT / "emips").rglob("*")):
             rel = p.relative_to(ROOT).as_posix()
             if p.is_dir() or "__pycache__" in rel or rel.startswith(SKIP):
                 continue
             z.write(p, rel)
+    languages = translations(run)
     groups = programs(run)
     groups.append({"group": "Examples in the guide", "items": guide_examples(out_dir)})
     (run / "programs.json").write_text(json.dumps(groups, indent=1), encoding="utf-8")
     print(f"{out_dir}: the guide, run/ ({(run / 'emips.zip').stat().st_size / 1e6:.1f} MB "
-          "emips.zip)")
+          f"emips.zip), {len(languages)} translation(s)")
     counter = counter if counter is not None else os.environ.get("EMIPS_GOATCOUNTER", "")
     if counter.strip():
         print(f"visit counter: {counter.strip()}.goatcounter.com in "

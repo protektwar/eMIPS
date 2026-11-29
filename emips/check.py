@@ -306,14 +306,14 @@ def _subject(t: str, line: int) -> tuple:
         return ("stalls", sm.group(1))
     if low in ("hi", "lo", "pc"):
         return ("special", low)
-    rm = re.fullmatch(r"\$(f[tsa]\d+)(?:\.([hsdq]))?", t, re.I)   # RISC-V: $fa0, $ft1.d
+    rm = re.fullmatch(r"\$(f[tsa]\d+)(?:\.(bf|[hsdq]))?", t, re.I)    # RISC-V: $fa0, $ft1.d
     if rm:
         from .riscv import FPR_NAMES
         name = rm.group(1).lower()
         if name not in FPR_NAMES:
             raise CheckError(line, f"not an FPU register: ${name}")
         return ("fpr", FPR_NAMES.index(name), (rm.group(2) or "").lower())
-    fm = re.fullmatch(r"(\$f\d+)(?:\.([hsdq]))?", t, re.I)
+    fm = re.fullmatch(r"(\$f\d+)(?:\.(bf|[hsdq]))?", t, re.I)       # (.bf: BF16, LF21)
     if fm:
         n = parse_fpr(fm.group(1))
         if n is None or n > 31:
@@ -672,8 +672,9 @@ def _read(s, subject: tuple) -> tuple[Any, int | None, str]:
             raise _Unavailable("this hart has no F / D extension")
         raw = m.fpr[n]
         if fmt:                                  # .h / .s / .d / .q: the value (21.2: unboxed)
+            from .fpu import BF16
             from .rvfpu import FMTS, number
-            f = FMTS[fmt]
+            f = BF16 if fmt == "bf" else FMTS[fmt]
             if f.bits > m.flen:
                 raise _Unavailable(f"this hart has no {fmt.upper()} format (FLEN {m.flen})")
             v = number(raw & ((1 << f.bits) - 1), f)

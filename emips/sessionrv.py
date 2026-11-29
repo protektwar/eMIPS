@@ -568,6 +568,8 @@ def interrupt_lines(m) -> list[str]:
                    f"0x{m.rnmi_exc_vector:x}")
     if c.aia is not None:                       # (the AIA: the tops, its CSRs, the IMSIC)
         out += c.aia.lines()
+    out += double_trap_lines(m)
+    out += pointer_masking_lines(m)
     out += cfi_lines(m)
     if c.hpm is not None and c.sscofpmf:        # (Sscofpmf 20.1-20.2)
         ovf = c.hpm.overflowed()
@@ -581,6 +583,68 @@ def interrupt_lines(m) -> list[str]:
                   if req is not None else "none")
                + ("" if not m.waiting else "  (WFI: waiting)" if m.wrs_until is None
                   else "  (WRS: waiting on the reservation set)"))
+    return out
+
+
+def pointer_masking_lines(m) -> list[str]:
+    """Pointer masking (LF18; priv. ch. 24): each mode's PMLEN from its PMM
+    field and whether its addresses are masked as virtual (sign-extended) or
+    physical (zero-extended) now; MXR's exception — the Interrupts tab, the
+    debugger's ``pm``."""
+    c = m.csrs
+    if not m.pm_ext:
+        return []
+    pm = {0: "off", 1: "off", 2: "PMLEN 7", 3: "PMLEN 16"}
+    rows = []
+    if c.smmpm:
+        rows.append(f"M {pm[c.mseccfg >> 32 & 3]} (mseccfg.PMM)")
+    if c.smnpm:
+        rows.append(f"{'HS' if c.has_h else 'S' if c.has_s else 'U'} "
+                    f"{pm[c.menvcfg >> 32 & 3]} (menvcfg.PMM)")
+    if c.ssnpm:
+        rows.append(f"U{'/ VU' if c.has_h else ''} {pm[c.senvcfg >> 32 & 3]} (senvcfg.PMM)")
+        if c.has_h:
+            rows.append(f"VS {pm[c.henvcfg >> 32 & 3]} (henvcfg.PMM); HLV / HSV from U "
+                        f"{pm[c.hstatus >> 48 & 3]} (hstatus.HUPMM)")
+    n = m.pmlen("load")
+    now = f"now ({m.mode_name}-mode): " + (
+        "no masking" + (" (MXR)" if (c.mstatus >> 19 & 1 or m.v and c.vsstatus >> 19 & 1)
+                        and m.priv != 3 else "") if not n else
+        f"bits 63:{64 - n} ignored, " + ("zero-extended (a physical address)"
+                                         if m.masked(1 << (63 - n)) == 1 << (63 - n)
+                                         else "sign-extended "
+                                         f"from bit {63 - n} (a virtual address)"))
+    return ["pointer masking: " + "; ".join(rows), now]
+
+
+def double_trap_lines(m) -> list[str]:
+    """Double traps (LF17; priv. 3.1.6.2, 12.1.1.5): mstatus.MDT (Smdbltrp),
+    sstatus / vsstatus.SDT and the DTE enables (Ssdbltrp), the critical-error
+    state — the Interrupts tab, the debugger's ``srs``."""
+    from . import rvcsr as CSR
+    c = m.csrs
+    out = []
+    if c.smdbltrp:
+        mdt = c.mstatus >> CSR.MDT & 1
+        out.append(f"Smdbltrp: mstatus.MDT {mdt}"
+                   + (" (a trap into M-mode now is a double trap: "
+                      + ("the RNMI handler takes it)" if c.smrnmi and c.mnstatus & CSR.NMIE
+                         else "a critical error)") if mdt else "")
+                   + (f"; dcsr.cetrig {int(bool(c.dcsr & CSR.DCSR_CETRIG))}"))
+    if c.ssdbltrp:
+        if not c.sdt_on():
+            out.append("Ssdbltrp: off (menvcfg.DTE 0: sstatus.SDT reads 0)")
+        else:
+            line = f"Ssdbltrp: menvcfg.DTE 1, sstatus.SDT {c.sdt()}"
+            if c.has_h:
+                line += (f"; henvcfg.DTE 1, vsstatus.SDT {c.sdt(True)}" if c.sdt_on(True)
+                         else "; henvcfg.DTE 0")
+            out.append(line + " (a trap into S / VS-mode with SDT 1 = a double trap "
+                       "into M-mode, mcause 16)")
+    k = m.critical
+    if k is not None:
+        out.append(f"CRITICAL ERROR at 0x{k['epc']:x}: {k['why']} — the hart has stopped "
+                   "(a reset ends it)")
     return out
 
 
@@ -651,6 +715,8 @@ def debug_lines(m) -> list[str]:
         out += m.hybrid.lines()
         if m.cluster is not None:
             out += m.cluster.dbu.lines()
+    if m.ctr is not None:                       # (LF20: the control transfer records)
+        out += m.ctr.lines()
     return out
 
 

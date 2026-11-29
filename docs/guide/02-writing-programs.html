@@ -69,6 +69,10 @@ MARS it is listed in <a href="#215-differences-from-mars-and-spim">2.15</a>.</p>
 <li><a href="#234-risc-v-more-directives-thread-local-storage-and-the-got">2.34 RISC-V: more directives, thread-local storage and the GOT</a></li>
 <li><a href="#235-pictures-files-sound-and-random-numbers">2.35 Pictures, files, sound and random numbers</a></li>
 <li><a href="#236-a-program-in-several-files">2.36 A program in several files</a></li>
+<li><a href="#237-risc-v-double-traps">2.37 RISC-V double traps</a></li>
+<li><a href="#238-risc-v-pointer-masking-tags-in-pointers">2.38 RISC-V pointer masking: tags in pointers</a></li>
+<li><a href="#239-risc-v-control-transfer-records">2.39 RISC-V control transfer records</a></li>
+<li><a href="#240-risc-v-bf16-brain-floating-point">2.40 RISC-V BF16: "brain" floating point</a></li>
 </ul>
 <hr>
 <h2 id="21-the-shape-of-a-program">2.1 The shape of a program</h2>
@@ -3360,6 +3364,212 @@ another editor and save it: eMIPS assembles the program again.  The listing
 instructions, and GDB (<a href="04-command-line.html#412-gdb--debugging-with-gdb">4.12</a>)
 gets a line table with both files: <code>break strlib.asm:14</code> and stepping
 work there too.  Lab 95 finds a bug in a library this way.</p>
+<h2 id="237-risc-v-double-traps">2.37 RISC-V double traps</h2>
+<p>A trap handler starts in a fragile moment: until it has saved
+<code>xepc</code>, <code>xcause</code> and <code>xtval</code>, a second trap would
+overwrite them, and the handler could never return to the program.  Two
+extensions catch such a <em>double trap</em> instead of letting it happen
+silently (<code>--rv-ext ..._smdbltrp_ssdbltrp</code>):</p>
+<ul>
+<li><strong>Smdbltrp</strong> — <code>mstatus.MDT</code> (RV32:
+<code>mstatush</code> bit 10).  Every trap into M-mode sets it; MRET (and SRET,
+MNRET leaving M-mode) clears it, and so may the handler once it is ready for
+another trap.  A trap into M-mode while MDT = 1 is <em>unexpected</em>: with
+Smrnmi (<a href="#230-risc-v-privileged-additions-counters-cache-blocks-rnmis">2.30</a>)
+the RNMI handler takes it, else the hart enters the <strong>critical-error
+state</strong> — it stops, changing nothing, and signals the platform (eMIPS
+stops the run: <code>critical error at ...</code>).  MDT is 1 at reset; eMIPS's
+boot clears it, as a firmware would.  While MDT = 1, <code>mstatus.MIE</code>
+cannot be set.</li>
+<li><strong>Ssdbltrp</strong> — <code>sstatus.SDT</code> (and the guest's
+<code>vsstatus.SDT</code>), on while M-mode sets <code>menvcfg.DTE</code>
+(<code>henvcfg.DTE</code> for a guest).  A trap into S-mode sets SDT, SRET clears
+it; a trap into S-mode while it is 1 becomes the <em>double-trap exception</em>
+into M-mode instead: <code>mcause</code> 16, <code>mtval2</code> = the cause the
+second trap had, <code>mepc</code> / <code>mtval</code> as it would have written
+them — and S-mode's own CSRs still hold the first trap.</li>
+</ul>
+<p>MDT at work — the trap sets it, MRET clears it:</p>
+<pre><code class="language-asm"># output: MDT in the handler: 1\nMDT after mret: 0
+# arch: rv64
+# rv-ext: imafdc_zicsr_zifencei_zicntr_smdbltrp
+        .data
+msg1:   .asciz "MDT in the handler: "
+msg2:   .asciz "\nMDT after mret: "
+        .text
+main:   la      t0, trap
+        csrw    mtvec, t0
+        li      a7, 0               # (no service: a real trap)
+        ecall                       # a trap into M-mode: MDT = 1
+        la      a0, msg2
+        li      a7, 4
+        ecall
+        jal     mdt                 # MRET has cleared it
+        li      a7, 10
+        ecall
+mdt:    csrr    a0, mstatus
+        srli    a0, a0, 42          # mstatus.MDT is bit 42 (RV32: mstatush bit 10)
+        andi    a0, a0, 1
+        li      a7, 1
+        ecall
+        ret
+        .balign 4
+trap:   mv      s1, ra
+        la      a0, msg1
+        li      a7, 4
+        ecall
+        jal     mdt
+        mv      ra, s1
+        csrr    t0, mepc
+        addi    t0, t0, 4
+        csrw    mepc, t0
+        mret
+</code></pre>
+<p>An S-mode handler that faults before it is ready, what the hart does
+without the extension, and the critical error: Lab 96
+(<a href="05-understanding.html#double-traps-mdt-sdt-and-the-critical-error">5.13</a>);
+the debugger's <code>dbltrp</code> and the Interrupts tab show MDT, SDT, DTE and
+a critical error (<a href="04-command-line.html#48-debugger-commands">4.8</a>).</p>
+<h2 id="238-risc-v-pointer-masking-tags-in-pointers">2.38 RISC-V pointer masking: tags in pointers</h2>
+<p>A 64-bit pointer has more bits than any address needs.  <em>Pointer
+masking</em> lets a program keep a <strong>tag</strong> in its top bits — memory
+checkers such as HWASAN put a small "allocation colour" there and compare it
+with the memory's own colour — and makes every load and store ignore those
+bits, so tagged pointers work unchanged.  Three extensions turn it on, each for
+the modes below the one that holds the switch (<code>--arch rv64 --rv-ext
+..._smmpm_smnpm_ssnpm</code>; RV64 only):</p>
+<ul>
+<li><strong>Smmpm</strong>: <code>mseccfg.PMM</code> (bits 33:32) for M-mode
+itself;</li>
+<li><strong>Smnpm</strong>: <code>menvcfg.PMM</code> for S-mode (HS), or U-mode
+on a hart without S;</li>
+<li><strong>Ssnpm</strong>: <code>senvcfg.PMM</code> for U-mode (and VU),
+<code>henvcfg.PMM</code> for a guest's VS-mode, <code>hstatus.HUPMM</code> for
+<code>hlv</code> / <code>hsv</code> executed in U-mode.</li>
+</ul>
+<p>PMM = <code>10</code> ignores the top 7 bits (PMLEN 7), <code>11</code> the
+top 16 (PMLEN 16), <code>00</code> none.  "Ignore" means: a <em>virtual</em>
+address (paging on) gets the top PMLEN bits copied from bit 63 - PMLEN (sign
+extension), a <em>physical</em> one (M-mode, or <code>satp</code> Bare) gets zeros
+there.  Only the accesses an instruction makes are masked — not fetches, page
+table walks or the values in registers:</p>
+<pre><code class="language-asm"># output: 42
+# arch: rv64
+# rv-ext: imafdc_zicsr_zifencei_zicntr_smmpm
+        .data
+value:  .word   42
+        .text
+main:   li      t0, 3               # mseccfg.PMM = 11: PMLEN 16 in M-mode
+        slli    t0, t0, 32
+        csrs    mseccfg, t0
+        la      t1, value
+        li      t0, 0xcafe          # a tag in bits 63:48
+        slli    t0, t0, 48
+        or      t1, t1, t0          # t1 = 0xcafe0000_1001xxxx
+        lw      a0, 0(t1)           # ... still loads value
+        li      a7, 1
+        ecall
+        li      a7, 10
+        ecall
+</code></pre>
+<p>A tag checker in software, a use-after-free caught, and what happens without
+masking: Lab 97 (<a href="05-understanding.html#pointer-masking-the-ignore-transformation">5.13</a>);
+the debugger's <code>pm</code> shows each mode's PMLEN
+(<a href="04-command-line.html#48-debugger-commands">4.8</a>).</p>
+<h2 id="239-risc-v-control-transfer-records">2.39 RISC-V control transfer records</h2>
+<p>A profiler or a crash report often needs to know <em>how</em> the program got
+somewhere: the last few calls, returns and branches.  The control transfer
+records (<code>--rv-ext ..._smctr</code>, or <code>_ssctr</code> for S-mode only)
+keep them in a small buffer inside the hart, at no cost to the program: every
+taken branch, jump, call, return, trap and trap return of the modes you enable
+writes one record — where it came from, where it went, its type and the
+cycles since the record before.</p>
+<ul>
+<li><strong>Turn it on</strong> per mode: <code>mctrctl</code> (CSR 0x34E) bits M, S,
+U; S-mode's <code>sctrctl</code> (0x14E) is the same register without M; a guest
+has <code>vsctrctl</code>.  Bits 47:32 leave types out (TKBRINH: taken
+branches, RETINH: returns ...), NTBREN adds not-taken branches, RASEMU turns
+the buffer into a return-address stack (calls push, returns pop).</li>
+<li><strong>Read it</strong> through the indirect CSRs: <code>siselect</code> = 0x200 +
+entry, then <code>sireg</code> = the source PC (bit 0: valid), <code>sireg2</code>
+= the target, <code>sireg3</code> = the type (bits 3:0) and the cycle count.
+Entry 0 is always the youngest record; <code>sctrdepth</code> sets 16 to 256
+entries, <code>sctrstatus</code> holds the write pointer and FROZEN.</li>
+<li><strong>Freeze it</strong> before looking (<code>sctrstatus.FROZEN</code>), or the
+reading code's own branches push the history away; a breakpoint or a counter
+overflow can freeze it for you (BPFRZ, LCOFIFRZ).  <code>sctrclr</code> empties
+it.</li>
+</ul>
+<p>GNU as 2.42 knows neither the CSR names nor <code>sctrclr</code>: the programs
+use the numbers (2.45 has both).</p>
+<pre><code class="language-asm"># output: 13 9
+# arch: rv64
+# rv-ext: imafdc_zicsr_zifencei_zicntr_smcsrind_smctr
+        .text
+main:   li      t0, 4               # mctrctl.M: record M-mode's transfers
+        csrw    0x34e, t0
+        jal     f                   # a direct call (type 9) ...
+        li      t0, 1
+        slli    t0, t0, 31
+        csrs    0x14f, t0           # sctrstatus.FROZEN: stop recording
+        li      t0, 0x200           # siselect = logical entry 0 (the youngest)
+        csrw    0x150, t0
+        csrr    a0, 0x153           # sireg3 = ctrdata
+        andi    a0, a0, 0xf         # its TYPE: 13, a function return
+        li      a7, 1
+        ecall
+        li      a0, 32              # a space
+        li      a7, 11
+        ecall
+        li      t0, 0x201           # entry 1: the call before it
+        csrw    0x150, t0
+        csrr    a0, 0x153
+        andi    a0, a0, 0xf         # 9
+        li      a7, 1
+        ecall
+        li      a7, 10
+        ecall
+f:      ret                         # ... and its return (type 13)
+</code></pre>
+<p>What leads to a crash, read from the buffer by the trap handler: Lab 98
+(<a href="05-understanding.html#control-transfer-records-inside">5.13</a>); the
+debugger's <code>ctr</code> and the Debug tab list the records
+(<a href="04-command-line.html#48-debugger-commands">4.8</a>).</p>
+<h2 id="240-risc-v-bf16-brain-floating-point">2.40 RISC-V BF16: "brain" floating point</h2>
+<p>BF16 is a 16-bit floating-point format with binary32's 8-bit exponent and
+only 7 fraction bits: the range of a <code>float</code> at a third of its
+precision, half the memory.  Machine-learning code stores weights and
+activations in it and computes in single precision.  RISC-V has no BF16
+arithmetic — only what that use needs (<code>--rv-ext ..._zfbfmin</code> and,
+for the vector unit, <code>_zvfbfmin_zvfbfwma</code>):</p>
+<ul>
+<li><strong>Zfbfmin</strong>: <code>fcvt.bf16.s</code> (round a single to BF16, by
+the rounding mode) and <code>fcvt.s.bf16</code> (widen, exact), plus Zfhmin's
+<code>flh</code> / <code>fsh</code> / <code>fmv.x.h</code> / <code>fmv.h.x</code> to
+move 16 bits.  A BF16 in an f register is NaN-boxed like a half.</li>
+<li><strong>Zvfbfmin</strong>: <code>vfncvtbf16.f.f.w</code> /
+<code>vfwcvtbf16.f.f.v</code> — whole vectors, at SEW = 16.</li>
+<li><strong>Zvfbfwma</strong>: <code>vfwmaccbf16.vv</code> / <code>.vf</code>: vd (single)
++= vs1 × vs2 (BF16), one rounding — the inner loop of a matrix product.</li>
+</ul>
+<pre><code class="language-asm"># output: 3.140625
+# arch: rv64
+# rv-ext: imafdc_zicsr_zifencei_zicntr_zfbfmin
+        .data
+pi:     .word   0x40490fdb          # pi as a single
+        .text
+main:   flw     ft0, pi, t0
+        fcvt.bf16.s fa1, ft0        # to BF16: 8 bits of precision left
+        fcvt.s.bf16 fa0, fa1        # back to single (exact)
+        li      a7, 2               # print_float: 3.140625
+        ecall
+        li      a7, 10
+        ecall
+</code></pre>
+<p>GNU as 2.42 and GCC 13 know none of them (binutils 2.45 does; C's
+<code>__bf16</code> needs GCC 14): eMIPS's assembler takes them.  What is lost
+and kept: Lab 99 (<a href="05-understanding.html#bf16-inside">5.13</a>); the checks
+read a BF16 as <code>$fa0.bf</code> (<a href="04-command-line.html#414-check--does-the-program-do-what-it-should">4.14</a>).</p>
 <hr>
 <nav class="pager" aria-label="Pages"><a href="index.html">Guide contents</a> · previous: <a href="01-getting-started.html">Phase 1 — Getting started</a> · next: <a href="03-the-gui.html">Phase 3 — The GUI in depth</a></nav>
 </main>

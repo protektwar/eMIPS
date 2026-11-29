@@ -114,7 +114,7 @@ CAUSE_NAMES = {
     13: "load page fault", 15: "store/AMO page fault",
     10: "environment call from VS-mode", 20: "instruction guest-page fault",
     21: "load guest-page fault", 22: "virtual instruction", 23: "store/AMO guest-page fault",
-    18: "software check",
+    18: "software check", 16: "double trap",
 }
 #: the privilege modes' names (with H: VU / VS when V = 1 — 21.1, Table 38)
 MODE_NAMES = {(3, 0): "M", (1, 0): "S", (0, 0): "U", (1, 1): "VS", (0, 1): "VU"}
@@ -127,7 +127,8 @@ from . import tracerv  # noqa: E402  (the views of the instructions)
 
 #: the extensions that need S-mode (LF8; Spike's isa_parser requirements)
 S_EXTENSIONS = frozenset({"svadu", "svpbmt", "svnapot", "svinval", "sstc", "sscofpmf",
-                          "sscsrind", "ssccfg", "smcdeleg", "ssaia"})
+                          "sscsrind", "ssccfg", "smcdeleg", "ssaia", "ssdbltrp",
+                          "ssnpm", "svrsw60t59b"})
 
 
 class RVTrap(Exception):
@@ -173,6 +174,17 @@ class DebugModeTrap(Exception):
         super().__init__(cause, tval)
         self.cause = cause
         self.tval = tval
+
+
+class CriticalError(SimException):
+    """The hart is in the critical-error state (Smdbltrp, priv. 3.1.6.2):
+    an unexpected trap into M-mode with no RNMI handler to take it.  It has
+    ceased executing (no architectural state changed, the PC included) and
+    asserts the critical-error signal; eMIPS's platform stops the run."""
+
+    def __init__(self, pc: int, cause: int, why: str) -> None:
+        super().__init__(f"critical error at 0x{pc:x}: {why}", addr=pc)
+        self.cause = cause
 
 
 class RVException(SimException):
@@ -278,6 +290,11 @@ class RVMachine(S.Machine):
     #: translation (priv. 22.2.3: emips.rvmmu's ssload / ssstore kinds)
     ss_access = False
     cbo_access = False
+    #: Control Transfer Records (LF20: emips.rvctr; None without Smctr / Ssctr)
+    ctr = None
+    #: pointer masking (LF18: Smmpm / Smnpm / Ssnpm on an RV64 hart) — False:
+    #: no access is ever masked (one test per access)
+    pm_ext = False
     #: Smrnmi (priv. ch. 8): the RNMI input (None or the RNMI's cause code)
     #: and the implementation-defined handler addresses (QEMU's
     #: rnmi-interrupt-vector / rnmi-exception-vector; 0 as QEMU and Spike)
@@ -321,6 +338,9 @@ class RVMachine(S.Machine):
         if s_only and "s" not in modes:        # (LF8: supervisor extensions; Spike's
             raise ValueError(f"{', '.join(sorted(s_only))}: supervisor-level, they need "
                              "S-mode (--rv-modes msu)")         # isa_parser)
+        if "svrsw60t59b" in parse_extensions(extensions) and arch == "rv32":
+            raise ValueError("svrsw60t59b: Sv39 and wider PTEs only (an RV64 hart; the "
+                             "20261127 manual 7.6)")
         if mmu is None:                         # S-mode: page-based translation (2b)
             from .rvmmu import RVMMU
             if core == "p8700" and "s" in modes:    # (its TLBs and walkers: 5c)
@@ -401,6 +421,9 @@ class RVMachine(S.Machine):
         self.debug_mode = False
         self.halt_request = False
         self._stepping = False
+        #: the critical-error state (Smdbltrp, LF17): None, or the unexpected
+        #: trap that caused it {"epc", "cause", "why"}
+        self.critical: dict | None = None
         #: the Debug Module the hart is attached to (emips.rvdm; it hears
         #: of every halt: halt groups) and an access it makes for an
         #: abstract command ("physical" / "virtual": aamvirtual)
@@ -415,6 +438,10 @@ class RVMachine(S.Machine):
         self.vector = VectorUnit(self, e) if "zve32x" in e else None
         #: the CSRs (emips.rvcsr)
         self.csrs = CSR.CSRFile(self)
+        self.pm_ext = self.csrs.smmpm or self.csrs.smnpm or self.csrs.ssnpm
+        if self.csrs.ssctr:
+            from .rvctr import CTR
+            self.ctr = CTR(self)
         self.pc = pc & self.amask
         #: where a reset starts the hart (reset_hart: the platform's vector)
         self.reset_pc = self.pc
@@ -570,6 +597,8 @@ class RVMachine(S.Machine):
     def advance(self, cycles: int = 1) -> None:
         self.cycles += cycles
         self.csrs.tick(cycles, self.count_mode, skip_cycle="mcycle" in self.counter_written)
+        if self.ctr is not None:                # (LF20: the elapsed-cycle counter)
+            self.ctr.tick(cycles)
         p = self.p8700
         if p is not None and p.counters.armed:
             p.counters.tick(cycles)
@@ -640,9 +669,59 @@ class RVMachine(S.Machine):
                 u.tlb_miss = t.tlb_miss
             raise u from None
 
+    # -- pointer masking (LF18; priv. ch. 24) ------------------------------------------
+
+    def pmlen(self, kind: str = "load") -> int:
+        """PMLEN of an explicit access now (24.2.5, 24.3; Spike's ``get_pmlen``):
+        the effective mode's PMM (MPRV / MPV, HLV / HSV's SPVP) — M-mode's in
+        mseccfg, S / HS's (or U's without S) in menvcfg, VS's in henvcfg, U /
+        VU's in senvcfg, and hstatus.HUPMM for HLV / HSV executed in U-mode;
+        0 for HLVX and while MXR is in effect (sstatus.MXR, or vsstatus.MXR
+        for a virtual access)."""
+        c = self.csrs
+        if self.hyp_access == "x":
+            return 0
+        priv, virt = self.mmu.effective(self, kind)
+        if priv == 3:
+            pmm = c.mseccfg >> 32 & 3
+        elif c.mstatus >> CSR.MXR & 1 or (virt and c.vsstatus >> CSR.MXR & 1):
+            return 0
+        elif not virt and (priv == 1 or not c.has_s):
+            pmm = c.menvcfg >> 32 & 3
+        elif virt and priv == 1:
+            pmm = c.henvcfg >> 32 & 3
+        elif self.priv == 0 and self.hyp_access is not None:
+            pmm = c.hstatus >> 48 & 3
+        else:
+            pmm = c.senvcfg >> 32 & 3
+        return (0, 0, 7, 16)[pmm]
+
+    def masked(self, addr: int, kind: str = "load") -> int:
+        """The "ignore" transformation of an explicit access's effective
+        address (24.2.2): the upper PMLEN bits replaced by the sign extension
+        of bit XLEN-PMLEN-1 for a virtual address, by zeros for a physical
+        one (M-mode, or the access's satp / vsatp in Bare mode).  Fetches and
+        implicit accesses are never masked (24.2.6)."""
+        if not self.pm_ext or kind == "fetch":
+            return addr
+        n = self.pmlen(kind)
+        if not n:
+            return addr
+        addr &= M64
+        keep = 64 - n
+        priv, virt = self.mmu.effective(self, kind)
+        c = self.csrs
+        atp = c.vsatp if virt else c.satp
+        if priv == 3 or atp >> 60 == 0:
+            return addr & ((1 << keep) - 1)
+        if addr >> (keep - 1) & 1:
+            return addr | (M64 ^ ((1 << keep) - 1))
+        return addr & ((1 << keep) - 1)
+
     def _access(self, addr: int, size: int, kind: str) -> tuple[list[int], int]:
         """Translate an access (sim.Machine) and check PMP on its physical
         bytes (priv. 3.7.1; fetches: per parcel in :meth:`_half`)."""
+        addr = self.masked(addr, kind)
         pas, cca = super()._access(addr, size, kind)
         if self.imsic_regions and kind != "fetch" and (size != 4 or pas[0] & 3):
             for lo, hi in self.imsic_regions:   # (AIA 3.5: an IMSIC page takes aligned
@@ -671,7 +750,10 @@ class RVMachine(S.Machine):
     def load(self, addr: int, size: int, kind: str = "load", pre: bool = True) -> int:
         """sim.Machine's load, with the load triggers: the address before
         the access (``pre``; LR / AMOs check it themselves, ahead of their
-        alignment), the data after it (Debug spec 5.5, Table 13)."""
+        alignment), the data after it (Debug spec 5.5, Table 13); the
+        address pointer-masked first (LF18: triggers see it masked, 24.2.6)."""
+        if self.pm_ext:
+            addr = self.masked(addr, kind)
         hy = self.hybrid
         if hy is not None:                      # (the P8700's Hybrid Debug: LF16)
             if self.debug_mode:
@@ -703,7 +785,10 @@ class RVMachine(S.Machine):
 
     def store(self, addr: int, value: int, size: int, *, gather: bool = True,
               atomic: bool = False) -> bool | None:
-        """sim.Machine's store, after the store triggers (address and data)."""
+        """sim.Machine's store, after the store triggers (address and data);
+        the address pointer-masked first (LF18)."""
+        if self.pm_ext:
+            addr = self.masked(addr, "store")
         hy = self.hybrid
         if hy is not None:                      # (the P8700's Hybrid Debug: LF16)
             if self.debug_mode:
@@ -728,6 +813,8 @@ class RVMachine(S.Machine):
     def trigger_check(self, op: str, addr: int, size: int) -> None:
         """The address triggers of an access (``op`` load / store) that
         are checked ahead of its alignment (LR, AMOs)."""
+        if self.pm_ext:
+            addr = self.masked(addr, op)
         if self.tm.loads if op == "load" else self.tm.stores:
             self.tm.memory(op, addr, size)
 
@@ -810,6 +897,9 @@ class RVMachine(S.Machine):
         returns it (``None`` when the fetch or decode trapped)."""
         if self.halted:
             return None
+        if self.critical is not None and not self.debug_mode:
+            self.critical_state()               # (LF17: Debug Mode with cetrig, or raises)
+            return None
         if self.debug_mode and self.hybrid is None:     # halted (Debug spec 4.1): the
             self.advance(1)                     # Debug Module drives the hart (phase 2f)
             return None
@@ -836,6 +926,20 @@ class RVMachine(S.Machine):
                 self.advance(1)
                 return None
         return self.issue(pc)
+
+    def critical_state(self) -> None:
+        """A hart in the critical-error state (priv. 3.1.6.2): with dcsr.cetrig
+        it enters Debug Mode instead of asserting the signal (Debug spec
+        4.9.1: cause 7 "other", extcause 0 "critical error"; resuming
+        returns to the state — so Debug Mode again); else
+        :class:`CriticalError` (the platform's action: the run stops)."""
+        k = self.critical
+        c = self.csrs
+        if c.smdbltrp and c.dcsr & CSR.DCSR_CETRIG and self.hybrid is None:
+            self.enter_debug(CSR.CAUSE_OTHER, k["epc"])
+            c.dcsr &= ~(7 << CSR.DCSR_EXTCAUSE_SHIFT)       # (extcause 0)
+            return
+        raise CriticalError(k["epc"], k["cause"], k["why"])
 
     def still_waiting(self) -> bool:
         """A WFI / WRS waits on (False: it has just ended): until an
@@ -963,6 +1067,8 @@ class RVMachine(S.Machine):
         self.pc = npc
         if self.ingress is not None:            # (the trace encoder: E-Trace 4.2)
             self.ingress.retire(pc, i, npc, mode)
+        if self.ctr is not None:                # (LF20: a control transfer record)
+            self.ctr.retire(pc, i, npc, mode, (self.priv, self.v))
         if self.call_hook is not None:          # (the debugger's call stack)
             self.call_hook(pc, i, i.raw, self.pc)
         if v is not None:
@@ -1069,7 +1175,6 @@ class RVMachine(S.Machine):
         into HS / M: htval / mtval2 = ``tval2``, htinst / mtinst = ``tinst``,
         hstatus SPV / SPVP / GVA or mstatus MPV / GVA, V = 0."""
         c = self.csrs
-        elp, c.elp = c.elp, 0                   # (22.1.2: xPELP = ELP, ELP = NO_LP_EXPECTED)
         if virt and interrupt and cause in (CSR.VSSI, CSR.VSTI, CSR.VSEI):
             cause -= 1                          # (VSSI -> SSI, VSTI -> STI, VSEI -> SEI)
         code = cause | ((1 << (self.xlen - 1)) if interrupt else 0)
@@ -1081,6 +1186,16 @@ class RVMachine(S.Machine):
             self.exception_log.append({"name": name, "cause": code, "epc": pc,
                                        "priv": self.priv, "v": self.v, "to": to,
                                        "virt": virt})
+        if to == 1 and c.ssdbltrp and c.sdt(virt):      # (12.1.1.5: an unexpected trap
+            e = self.exception_log[-1] if self.exception_log else {}    # into S / VS:
+            e.update(name=f"double trap ({e.get('name') or cause_name(cause)})",
+                     cause=CSR.DOUBLE_TRAP, to=3, virt=False)   # the double-trap exception
+            tval2, tinst = code, tinst if c.has_h else 0    # into M, mtval2 = the cause
+            cause, code, interrupt, to, virt = CSR.DOUBLE_TRAP, CSR.DOUBLE_TRAP, False, 3, False
+        if to == 3 and c.smdbltrp and vector is None and self._unexpected():
+            self._double_trap_m(pc, code, cause)    # (3.1.6.2: the RNMI handler or a
+            return                                  # critical error)
+        elp, c.elp = c.elp, 0                   # (22.1.2: xPELP = ELP, ELP = NO_LP_EXPECTED)
         if to == 1 and virt:
             c.vsepc = pc & ~1
             c.vscause = code
@@ -1089,6 +1204,8 @@ class RVMachine(S.Machine):
             c.vsstatus = vs | (c.vsstatus >> CSR.SIE & 1) << CSR.SPIE | (self.priv & 1) << CSR.SPP
             if c.zicfilp:
                 c.vsstatus = (c.vsstatus & ~(1 << CSR.SPELP)) | elp << CSR.SPELP
+            if c.sdt_on(True):                  # (12.1.1.5 / 21.2.11: SDT = 1)
+                c.vsstatus |= 1 << CSR.SDT
             tvec = c.vstvec
         elif to == 1:
             c.sepc = pc & ~1
@@ -1098,6 +1215,8 @@ class RVMachine(S.Machine):
             c.set_status(spie=c.status_bit(CSR.SIE), sie=0, spp=self.priv)
             if c.zicfilp:
                 c.mstatus = (c.mstatus & ~(1 << CSR.SPELP)) | elp << CSR.SPELP
+            if c.sdt_on():                      # (12.1.1.5: SDT = 1)
+                c.mstatus |= 1 << CSR.SDT
             if c.has_h:                         # (21.2.1: SPV, SPVP when V was 1, GVA)
                 h = c.hstatus & ~((1 << CSR.H_SPV) | (1 << CSR.H_GVA))
                 if self.v:
@@ -1118,6 +1237,10 @@ class RVMachine(S.Machine):
                 c.mtval2, c.mtinst = tval2 & self.amask, tinst & self.amask
                 c.mstatus = (c.mstatus & ~((1 << CSR.MPV) | (1 << CSR.GVA))) \
                     | self.v << CSR.MPV | int(gva) << CSR.GVA
+            elif c.ssdbltrp:                    # (12.1.1.5: mtval2 with Ssdbltrp)
+                c.mtval2 = tval2 & self.amask
+            if c.smdbltrp:                      # (3.1.6.2: MDT = 1)
+                c.mstatus |= 1 << CSR.MDT
             self.v = 0
             tvec = c.mtvec
             tm = self.tm
@@ -1143,6 +1266,50 @@ class RVMachine(S.Machine):
             e.update(addr=pc, vector=self.pc, why=why)
         if self.ingress is not None:            # (E-Trace 4.2: a trap block)
             self.ingress.trap(pc, cause, tval, interrupt, mode)
+        if self.ctr is not None:                # (LF20, 11.5.1: a trap record)
+            self.ctr.trap(pc, self.pc, cause, interrupt, mode, (self.priv, self.v))
+
+    def _unexpected(self) -> bool:
+        """3.1.6.2: a trap into M-mode is unexpected when MDT is 1, or (Smrnmi)
+        when it happens in M-mode with mnstatus.NMIE = 0."""
+        c = self.csrs
+        if c.mstatus >> CSR.MDT & 1:
+            return True
+        return c.smrnmi and self.priv == 3 and not c.mnstatus & CSR.NMIE
+
+    def _double_trap_m(self, pc: int, code: int, cause: int) -> None:
+        """An unexpected trap into M-mode (3.1.6.2).  With Smrnmi and NMIE = 1
+        the RNMI handler takes it: mnepc / mncause = what mepc / mcause would
+        have got, mnstatus says M-mode (MNPP 3, MNPV 0; MNPELP = ELP, as an
+        RNMI), NMIE = 0, the PC = the RNMI handler's address — mtval / mtval2
+        are not written.  Else the critical-error state: nothing changes (the
+        PC neither); :meth:`critical_state` decides what follows."""
+        c = self.csrs
+        e = self.exception_log[-1] if self.exception_log else {}
+        name = e.get("name") or cause_name(cause)
+        if c.smrnmi and c.mnstatus & CSR.NMIE:
+            c.mnepc = pc & ~1
+            c.mncause = code & self.amask
+            c.mnstatus = (c.mnstatus & ~(CSR.NMIE | CSR.MNPV)) | 3 << CSR.MNPP_SHIFT
+            if c.zicfilp:
+                c.mnstatus = (c.mnstatus & ~CSR.MNPELP) | (CSR.MNPELP if c.elp else 0)
+                c.elp = 0
+            mode = (self.priv, self.v)
+            self.priv, self.v = 3, 0
+            self.pc = self.rnmi_vector & self.amask
+            e.update(name=f"double trap in M-mode ({name})", to=3, virt=False,
+                     error=f"double trap in M-mode ({name})", addr=pc, vector=self.pc,
+                     why=f"MDT = 1: to the RNMI handler, mncause 0x{c.mncause:x}, "
+                         f"mnepc 0x{c.mnepc:x}")
+            if self.ingress is not None:
+                self.ingress.trap(pc, cause, 0, code != cause, mode)
+            return
+        why = (f"{name} while mstatus.MDT = 1" if c.mstatus >> CSR.MDT & 1
+               else f"{name} in the RNMI handler (mnstatus.NMIE = 0)")
+        self.critical = {"epc": pc, "cause": code, "why": why}
+        e.update(name=f"critical error ({name})", to=None, error="critical error",
+                 addr=pc, why=why)
+        self.critical_state()
 
     def _take_nmi(self, pc: int) -> None:
         """An NMI (priv. 3.4: M-mode, mepc = the interrupted instruction,
@@ -1242,7 +1409,11 @@ class RVMachine(S.Machine):
         self.pmp = PMP(self.xlen, self.pmp.entries)
         self.tm = Triggers(self, self.tm.count)
         self.csrs = CSR.CSRFile(self)
+        if self.ctr is not None:                # (11: the CTR state at its reset values)
+            from .rvctr import CTR
+            self.ctr = CTR(self)
         self.debug_mode = self.waiting = self._stepping = self.halt_request = False
+        self.critical = None                    # (LF17: a reset ends the critical error)
         self.wrs_until = None
         self.reservation = None
         self.dm_access = None
@@ -1554,12 +1725,38 @@ def _mret(m, i, pc):
     if c.zicfilp:                               # (22.1.2: ELP = MPELP if yLPE; MPELP = 0)
         c.elp = (c.mstatus >> CSR.MPELP & 1) if c.xlpe(m.priv, m.v) else 0
         c.mstatus &= ~(1 << CSR.MPELP)
+    _clear_dt(c, m.priv, m.v, True)
     if m.p8700 is not None and m.p8700.mret():  # (MD01502 7.3.9: ERL, MTW, MPPPS)
         c.set_status(mpp=1)
     tm = m.tm
     if tm.count and not c.has_s:                # Debug spec 5.7.6: MTE = MPTE
         tm.tcontrol = MPTE | MTE if tm.tcontrol & MPTE else 0
     return c.read(0x341)
+
+
+def _clear_dt(c, prv: int, virt: int, from_m: bool) -> None:
+    """3.1.6.2 / 12.1.1.5 / 21.6.4: an xRET from M-mode (MRET, SRET in
+    M-mode; MNRET to a mode below M) clears MDT; when it goes to U, VS or VU
+    sstatus.SDT too, to VU vsstatus.SDT too (Spike's mret.h / sret.h)."""
+    if from_m and c.smdbltrp:
+        c.mstatus &= ~(1 << CSR.MDT)
+    if c.ssdbltrp and (prv == 0 or virt):
+        c.mstatus &= ~(1 << CSR.SDT)
+        if virt and prv == 0:
+            c.vsstatus &= ~(1 << CSR.SDT)
+
+
+@_x("sctrclr")
+def _sctrclr(m, i, pc):
+    """SCTRCLR (Smctr / Ssctr 11.3.1, 11.4): the state enables first, then
+    illegal in U-mode / virtual in VU-mode; zeroes every CTR entry, the
+    cycle counter and CCV."""
+    if m.ctr is None:
+        raise RVTrap(ILLEGAL, i.raw)
+    CSR.ctr_state_check(m.csrs, i.raw)
+    if m.priv == 0:
+        raise RVTrap(VIRTUAL if m.v else ILLEGAL, i.raw)
+    m.ctr.clear()
 
 
 @_x("mnret")
@@ -1579,6 +1776,8 @@ def _mnret(m, i, pc):
     if c.zicfilp:                               # (8.4: ELP = MNPELP AND yLPE)
         c.elp = int(bool(s & CSR.MNPELP) and c.xlpe(m.priv, m.v))
         c.mnstatus &= ~CSR.MNPELP
+    if prv != 3:                                # (3.1.6.2: MDT only below M)
+        _clear_dt(c, m.priv, m.v, True)
     return c.read(0x741)
 
 
@@ -1601,16 +1800,24 @@ def _sret(m, i, pc):
         if c.zicfilp:                           # (22.1.2: the VS-level SPELP)
             c.elp = (c.vsstatus >> CSR.SPELP & 1) if c.xlpe(m.priv, 1) else 0
             c.vsstatus &= ~(1 << CSR.SPELP)
+        c.vsstatus &= ~(1 << CSR.SDT)           # (21.6.4: in VS-mode vsstatus.SDT = 0)
         return epc
     if not c.has_s or m.priv < 1 or (m.priv == 1 and c.status_bit(CSR.TSR)):
         raise RVTrap(ILLEGAL, i.raw)
     epc = c.read(0x141)
     spp = c.status_bit(CSR.SPP)
     c.set_status(sie=c.status_bit(CSR.SPIE), spie=1, spp=0, mprv=0)
+    was = m.priv
     m.priv = spp
     if c.has_h:
         m.v = c.hstatus >> CSR.H_SPV & 1
         c.hstatus &= ~(1 << CSR.H_SPV)
+    if was == 3:                                # (3.1.6.2: SRET in M-mode as MRET)
+        _clear_dt(c, m.priv, m.v, True)
+    elif c.ssdbltrp:                            # (12.1.1.5: SRET clears SDT; to VU
+        c.mstatus &= ~(1 << CSR.SDT)            # vsstatus's too, 21.6.4)
+        if m.v and m.priv == 0:
+            c.vsstatus &= ~(1 << CSR.SDT)
     if c.zicfilp:                               # (22.1.2: ELP = SPELP if yLPE; SPELP = 0)
         c.elp = (c.mstatus >> CSR.SPELP & 1) if c.xlpe(m.priv, m.v) else 0
         c.mstatus &= ~(1 << CSR.SPELP)
@@ -1780,7 +1987,7 @@ def _cbo_target(m: RVMachine, i: RV, kind: str) -> tuple[int, int, int, int]:
     whole block (a management CBO: a load or a store allowed; zero: a
     store; an I/O region: a store access fault); the store triggers on the
     block (19.4.2.4)."""
-    ea = _reg(m, i.f["rs1"])
+    ea = m.masked(_reg(m, i.f["rs1"]), kind)    # (LF18: 24.2.6, the CMOs)
     base = ea & ~(CBO_BLOCK - 1) & m.amask
     if m.tm.stores:
         m.tm.memory("store", base, CBO_BLOCK)
@@ -1977,6 +2184,8 @@ def _clear_reservation(m: RVMachine, addr: int, size: int) -> None:
 
 
 def _aligned(m: RVMachine, addr: int, size: int, store: bool) -> None:
+    if m.pm_ext:                                # (LF18: tval = the masked address)
+        addr = m.masked(addr, "store" if store else "load")
     if addr % size:                             # (GVA: the access's V — MPRV with MPV)
         virt = m.mmu.effective(m, "store" if store else "load")[1] \
             if hasattr(m.mmu, "effective") else 0
@@ -1985,7 +2194,7 @@ def _aligned(m: RVMachine, addr: int, size: int, store: bool) -> None:
 
 def _lr(size: int):
     def ex(m, i, pc):
-        addr = _reg(m, i.f["rs1"])
+        addr = m.masked(_reg(m, i.f["rs1"]))    # (LF18: the reservation's address)
         m.trigger_check("load", addr, size)     # (Debug spec Table 13: before alignment)
         _aligned(m, addr, size, False)
         v = m.load(addr, size, pre=False)
@@ -1999,7 +2208,7 @@ def _lr(size: int):
 
 def _sc(size: int):
     def ex(m, i, pc):
-        addr = _reg(m, i.f["rs1"])
+        addr = m.masked(_reg(m, i.f["rs1"]), "store")
         _aligned(m, addr, size, True)
         ok = m.reservation == (addr, size)
         m.reservation = None                    # 13.2: SC invalidates it either way

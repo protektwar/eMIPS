@@ -49,10 +49,12 @@ PAGE = 12
 V, R, W, X, U, G, A, D = (1 << k for k in range(8))
 #: xenvcfg.SSE (Zicfiss, 3.1.18 / 21.2.5): the stage's shadow-stack pages
 SSE = 1 << 3
-#: Svnapot's N, Svpbmt's PBMT (62:61), the reserved bits 60:54 (priv. 12.4, 13, 14)
+#: Svnapot's N, Svpbmt's PBMT (62:61), the reserved bits 60:54 (priv. 12.4, 13, 14);
+#: with Svrsw60t59b (LF19; the 20261127 manual 7.6) 60:59 are software's
 N = 1 << 63
 PBMT_SHIFT = 61
 RESERVED = 0x7F << 54
+RSW60_59 = 3 << 59
 #: the CCAs PBMT gives (14, Table 37): NC = uncached accelerated, IO = uncached
 PBMT_CCA = {1: 7, 2: 2}
 #: page faults by access kind (priv. Table 14)
@@ -463,10 +465,15 @@ class RVMMU:
 
     @staticmethod
     def _bits_ok(m, pte: int, kind: str, env: int, exc, *args) -> None:
-        """The bits 63:54 of an Sv39-Sv57 PTE (12.4, 13, 14): reserved 60:54,
-        N without Svnapot, PBMT without xenvcfg.PBMTE (or Svpbmt), PBMT 3."""
+        """The bits 63:54 of an Sv39-Sv57 PTE (12.4, 13, 14): reserved 60:54
+        (58:54 with Svrsw60t59b: 60:59 are the software's, ignored — both
+        stages), N without Svnapot, PBMT without xenvcfg.PBMTE (or Svpbmt),
+        PBMT 3."""
         if pte & RESERVED:
-            raise exc(*args, "reserved PTE bits set (60:54)")
+            if pte & RESERVED & ~RSW60_59:
+                raise exc(*args, "reserved PTE bits set (58:54)")
+            if "svrsw60t59b" not in m.extensions:
+                raise exc(*args, "reserved PTE bits set (60:59: no Svrsw60t59b)")
         if pte & N and "svnapot" not in m.extensions:
             raise exc(*args, "N set without Svnapot")
         pbmt = pte >> PBMT_SHIFT & 3

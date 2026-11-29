@@ -42,7 +42,20 @@ vsatp likewise (WARL) — but a write of satp with V = 1 and an
 unsupported MODE does nothing; hedeleg's writable bits are Table 39's
 "writable" ones plus bit 0 (Spike: also with C) and 19 with Zicntr
 (medeleg's too).
-Choices: ``sim.DEVIATIONS["RISC-V"]``, ``["RISC-V hypervisor"]``.
+**Double traps** (LF17, Smdbltrp / Ssdbltrp: priv. 3.1.6.2, 12.1.1.5,
+3.1.18, 21.2.5, 21.2.11): mstatus.MDT (reset 1) and sstatus / vsstatus.SDT
+— SDT exists while menvcfg.DTE (vsstatus's: and henvcfg.DTE) is 1, else it
+reads 0 and is not written (Spike); an explicit write that leaves MDT /
+SDT at 1 clears MIE / SIE.  The traps themselves: ``RVMachine._enter``.
+**Pointer masking** (LF18, Smmpm / Smnpm / Ssnpm: priv. ch. 24): the 2-bit
+WARL PMM fields — mseccfg[33:32] for M-mode (Smmpm; mseccfg exists then),
+menvcfg[33:32] for S / HS-mode, or U-mode on a hart without S (Smnpm),
+senvcfg[33:32] for U / VU, henvcfg[33:32] for VS and hstatus.HUPMM[49:48]
+for HLV / HSV in U-mode (Ssnpm): 00 off, 10 PMLEN 7, 11 PMLEN 16; the
+reserved 01 is written as 00 (Spike); read-only 0 on RV32.  The masking
+itself: ``RVMachine.masked``.
+Choices: ``sim.DEVIATIONS["RISC-V"]``, ``["RISC-V hypervisor"]``, ``["RISC-V
+double traps"]``, ``["RISC-V pointer masking"]``.
 """
 
 from __future__ import annotations
@@ -89,7 +102,8 @@ VS_ALIAS = {0x100: 0x200, 0x104: 0x204, 0x105: 0x205, 0x140: 0x240, 0x141: 0x241
             0x142: 0x242, 0x143: 0x243, 0x144: 0x244, 0x180: 0x280,
             0x14D: 0x24D, 0x15D: 0x25D,                 # (Sstc 19.2.1: vstimecmp)
             0x150: 0x250, **{0x150 + k: 0x250 + k for k in (1, 2, 3, 5, 6, 7)},   # (5.4)
-            0x15C: 0x25C, 0xDB0: 0xEB0, 0x114: 0x214, 0x154: 0x254}    # (AIA 2.3)
+            0x15C: 0x25C, 0xDB0: 0xEB0, 0x114: 0x214, 0x154: 0x254,    # (AIA 2.3)
+            0x14E: 0x24E}                               # (LF20: vsctrctl, 11.1.3)
 #: the virtual-instruction exception (21.6.1)
 VIRTUAL_INSTRUCTION = 22
 # LF8: the privileged additions
@@ -101,6 +115,16 @@ SE_C, SE_FCSR, SE_JVT = 1, 2, 4
 SE_P1P13, SE_CONTEXT, SE_CSRIND, SE_ENVCFG, SE0 = 1 << 56, 1 << 57, 1 << 60, 1 << 62, 1 << 63
 #: the AIA's state-enable bits (AIA 2.5): 58 the IMSIC's state, 59 the rest
 SE_IMSIC, SE_AIA = 1 << 58, 1 << 59
+#: Smctr / Ssctr (LF20; priv. 11.4): the state-enable bit of the CTR state
+SE_CTR = 1 << 54
+#: Ssqosid (LF19; priv. ch. 18): mstateen0.SRMCFG, srmcfg's RCID 11:0 / MCID 27:16
+SE_SRMCFG, SRMCFG_MASK = 1 << 55, 0xFFF | 0xFFF << 16
+#: LF17 double traps: mstatus / sstatus / vsstatus SDT, mstatus MDT (RV32: mstatush
+#: bit 10), xenvcfg DTE, the double-trap exception (3.1.15), dcsr cetrig / extcause
+SDT, MDT, DTE, DOUBLE_TRAP = 24, 42, 1 << 59, 16
+#: LF18 pointer masking: the PMM fields (xenvcfg / mseccfg 33:32, hstatus.HUPMM 49:48)
+PMM, HUPMM = 3 << 32, 3 << 48
+DCSR_CETRIG, DCSR_EXTCAUSE_SHIFT, CAUSE_OTHER = 1 << 19, 24, 7
 #: mnstatus (8.3): NMIE, MNPV, MNPP 12:11
 NMIE, MNPV, MNPP_SHIFT = 1 << 3, 1 << 7, 11
 #: mseccfg (6.2; 31.5.3): MML, MMWP, RLB, USEED, SSEED
@@ -212,6 +236,24 @@ class CSRFile:
         self.smcntrpmf = "smcntrpmf" in e
         self.stateen = "smstateen" in e
         self.smrnmi = "smrnmi" in e
+        #: Smdbltrp / Ssdbltrp (LF17): mstatus.MDT is 1 at reset (3.1.6.2)
+        self.smdbltrp = "smdbltrp" in e and generic
+        self.ssdbltrp = "ssdbltrp" in e and self.has_s and generic
+        if self.smdbltrp:
+            self.mstatus |= 1 << MDT
+        #: Smctr / Ssctr (LF20, ch. 11: S-mode and the indirect CSRs needed;
+        #: the state itself: emips.rvctr, RVMachine.ctr)
+        self.smctr = "smctr" in e and self.has_s and generic
+        self.ssctr = ("ssctr" in e or self.smctr) and self.has_s and generic
+        #: Ssqosid (LF19, ch. 18): srmcfg — RCID / MCID, reset 0 (the suggested
+        #: value; Spike's)
+        self.ssqosid = "ssqosid" in e and generic
+        self.srmcfg = 0
+        #: Smmpm / Smnpm / Ssnpm (LF18; RV64 only: the fields read 0 on RV32)
+        rv64 = m.xlen == 64 and generic
+        self.smmpm = "smmpm" in e and rv64
+        self.smnpm = "smnpm" in e and rv64
+        self.ssnpm = "ssnpm" in e and self.has_s and rv64
         self.smepmp = "smepmp" in e
         #: Smaia / Ssaia (AIA ch. 2; Smaia brings Ssaia with S-mode and
         #: Smcsrind / Sscsrind with them: Spike's isa_parser)
@@ -293,8 +335,10 @@ class CSRFile:
         self.mstatus = s
 
     def mstatus_value(self) -> int:
-        """mstatus as read (SD = FS or XS Dirty)."""
+        """mstatus as read (SD = FS or XS Dirty; SDT 0 while menvcfg.DTE is 0)."""
         s = self.mstatus
+        if not self.sdt_on():
+            s &= ~(1 << SDT)
         if (s >> FS_SHIFT) & 3 == 3 or (s >> VS_SHIFT) & 3 == 3:     # (30.3.2: VS too)
             s |= 1 << (self.m.xlen - 1) if self.m.xlen == 32 else 1 << 63
         return s
@@ -316,17 +360,47 @@ class CSRFile:
             mask |= (1 << MPV) | (1 << GVA)
         if self.zicfilp:                        # (3.1.6.8: the previous ELP)
             mask |= (1 << MPELP) | ((1 << SPELP) if self.has_s else 0)
+        if self.smdbltrp:                       # (3.1.6.2)
+            mask |= 1 << MDT
+        if self.sdt_on():                       # (12.1.1.5: while menvcfg.DTE)
+            mask |= 1 << SDT
         return mask
 
     def write_mstatus(self, v: int, mask: int | None = None) -> None:
+        """An explicit write of mstatus / mstatush / sstatus: the bits of
+        ``mask``; MDT = 1 afterwards clears MIE, SDT = 1 SIE (3.1.6.2,
+        12.1.1.5: whatever the same write gives them)."""
         mask = self.mstatus_mask() if mask is None else mask
         mpp = self.legal_mode((v >> MPP_SHIFT) & 3)
         v = (v & ~(3 << MPP_SHIFT)) | (mpp << MPP_SHIFT)
-        self.mstatus = (self.mstatus & ~mask) | (v & mask)
+        s = (self.mstatus & ~mask) | (v & mask)
+        if s >> MDT & 1:
+            s &= ~(1 << MIE)
+        if s >> SDT & 1 and self.sdt_on():
+            s &= ~(1 << SIE)
+        self.mstatus = s
 
-    def sstatus_mask(self) -> int:
-        """sstatus's writable bits (priv. 10.1.1)."""
+    # -- double traps (LF17) ---------------------------------------------------------
+
+    def sdt_on(self, virt: bool = False) -> bool:
+        """Ssdbltrp in effect: menvcfg.DTE (and henvcfg.DTE for VS-mode's
+        vsstatus.SDT) — else the hart "behaves as though Ssdbltrp is not
+        implemented" (3.1.18, 21.2.5)."""
+        if not self.ssdbltrp or not self.menvcfg & DTE:
+            return False
+        return not virt or bool(self.henvcfg & DTE)
+
+    def sdt(self, virt: bool = False) -> int:
+        """sstatus.SDT (``virt``: vsstatus.SDT) as read."""
+        if not self.sdt_on(virt):
+            return 0
+        return ((self.vsstatus if virt else self.mstatus) >> SDT) & 1
+
+    def sstatus_mask(self, virt: bool = False) -> int:
+        """sstatus's writable bits (priv. 10.1.1); ``virt``: vsstatus's."""
         mask = (1 << SIE) | (1 << SPIE) | (1 << SPP)
+        if self.sdt_on(virt):                   # (12.1.1.5, 21.2.11)
+            mask |= 1 << SDT
         if self.m.paging:
             mask |= (1 << SUM) | (1 << MXR)
         if self.m.flen:
@@ -349,6 +423,8 @@ class CSRFile:
         """vsstatus as read (21.2.11): sstatus's fields, SD from its own FS /
         VS, UXL = VSXLEN."""
         s = self.vsstatus
+        if not self.sdt_on(True):
+            s &= ~(1 << SDT)
         if (s >> FS_SHIFT) & 3 == 3 or (s >> VS_SHIFT) & 3 == 3:
             s |= 1 << (self.m.xlen - 1)
         return s
@@ -409,7 +485,7 @@ class CSRFile:
     def henv(self) -> int:
         """henvcfg as read: PBMTE / STCE / ADUE / SSE read 0 while
         menvcfg's are 0 (21.2.5; Spike's henvcfg_csr_t)."""
-        return self.henvcfg & (self.menvcfg | ~(PBMTE | STCE | ADUE | SSE))
+        return self.henvcfg & (self.menvcfg | ~(PBMTE | STCE | ADUE | SSE | DTE))
 
     def timer_signals(self) -> int:
         """Sstc's STIP / VSTIP as the comparators give them now."""
@@ -647,6 +723,9 @@ class CSRFile:
             raise RVTrap(VIRTUAL_INSTRUCTION, insn)
         vs = num >> 8 == 2 or v                 # (vsireg*, or sireg* that is vsireg*)
         sel = self.vsiselect if vs else self.siselect
+        if self.ssctr and 0x200 <= sel <= 0x2FF:        # (LF20: the CTR entries, 11.2 /
+            ctr_state_check(self, insn)                 # 11.4)
+            return
         if self.cdeleg and DELEG_FIRST <= sel <= DELEG_LAST:
             if num >> 8 == 2:                   # vsireg* from M / HS: illegal (9.1)
                 if not v:
@@ -1014,12 +1093,15 @@ def _r_vsie(c: CSRFile) -> int:
 
 
 def _w_vsstatus(c: CSRFile, v: int) -> None:
-    mk = c.sstatus_mask()
-    c.vsstatus = (c.vsstatus & ~mk) | (v & mk)
+    mk = c.sstatus_mask(True)
+    s = (c.vsstatus & ~mk) | (v & mk)
+    if s >> SDT & 1 and c.sdt_on(True):         # (12.1.1.5 in VS-mode)
+        s &= ~(1 << SIE)
+    c.vsstatus = s
 
 
 def _r_vsstatus(c: CSRFile) -> int:
-    read = c.sstatus_mask() | (3 << XS_SHIFT) | (1 << UBE) | (1 << (c.m.xlen - 1))
+    read = c.sstatus_mask(True) | (3 << XS_SHIFT) | (1 << UBE) | (1 << (c.m.xlen - 1))
     if c.m.xlen == 64:
         read |= 3 << UXL_SHIFT
     return c.vsstatus_value() & read
@@ -1040,7 +1122,8 @@ def _w_dcsr(c: CSRFile, v: int) -> None:
     mk = D.EBREAKM | D.STEP | D.MPRVEN | (D.EBREAKS if c.has_s else 0) \
         | (D.EBREAKU if c.has_u else 0) \
         | (D.EBREAKVS | D.EBREAKVU | D.DCSR_V if c.has_h else 0) \
-        | (DCSR_PELP if c.zicfilp else 0)       # (4.9.1: H; pelp with Zicfilp)
+        | (DCSR_PELP if c.zicfilp else 0) \
+        | (DCSR_CETRIG if c.smdbltrp else 0)    # (4.9.1: H; pelp / cetrig)
     c.dcsr = (c.dcsr & ~(mk | 3)) | (v & mk) | c.legal_mode(v & 3)
 
 
@@ -1072,6 +1155,10 @@ def _envcfg_mask(c: CSRFile, level: str) -> int:
         mask |= LPE
     if c.zicfiss:
         mask |= SSE
+    if level != "s" and c.ssdbltrp:             # (LF17: 3.1.18, 21.2.5)
+        mask |= DTE
+    if c.smnpm if level == "m" else c.ssnpm:    # (LF18: 24.3.1 / 24.3.2)
+        mask |= PMM
     return mask
 
 
@@ -1087,8 +1174,10 @@ def _w_envcfg(name: str, level: str, half: str) -> Callable[[CSRFile, int], None
         v64 = (v & M32) << 32 if rv32h else v
         if not rv32h and (v >> 4) & 3 == 2:
             v64 &= ~CBIE
+        if (v64 & PMM) == 1 << 32:              # (LF18: the reserved PMM 01 -> 00, Spike)
+            v64 &= ~PMM
         if level == "h":
-            keep = c.menvcfg | ~(PBMTE | STCE | ADUE | SSE)
+            keep = c.menvcfg | ~(PBMTE | STCE | ADUE | SSE | DTE)
             v64 = (v64 & keep) | (c.henvcfg & ~keep)
         if level == "s":                        # (SSE kept while it reads 0: Spike)
             gate = c.henv() if c.m.v else c.menvcfg
@@ -1117,13 +1206,15 @@ def _mstateen_mask(c: CSRFile, i: int) -> int:
     CSRIND (Sscsrind), P1P13 (RV32 with H), SE0; mstateen1-3: SE0."""
     if i:
         return SE0
-    return _hstateen_mask(c, 0) | (SE_P1P13 if c.has_h and c.m.xlen == 32 else 0)
+    return _hstateen_mask(c, 0) | (SE_P1P13 if c.has_h and c.m.xlen == 32 else 0) \
+        | (SE_SRMCFG if c.ssqosid else 0)       # (ch. 18: mstateen0 only)
 
 
 def _hstateen_mask(c: CSRFile, i: int) -> int:
     if i:
         return SE0
     return _sstateen_mask(c, 0) | SE0 | (SE_ENVCFG | SE_CONTEXT if c.has_s else 0) \
+        | (SE_CTR if c.ssctr else 0) \
         | (SE_CSRIND if c.sscsrind else 0) | (SE_AIA if c.ssaia else 0) \
         | (SE_IMSIC if c.ssaia and c.imsic() is not None else 0)     # (AIA 2.5)
 
@@ -1193,6 +1284,47 @@ def _pre_stateen(bit: int, *, virt: bool = True, index: int | None = None):
     return check
 
 
+def _pre_srmcfg(c: CSRFile, num: int, write: bool, insn: int) -> None:
+    """srmcfg (18.1; Spike's srmcfg_csr_t): with Smstateen mstateen0.SRMCFG = 0
+    makes it illegal below M-mode; with V = 1 it is a virtual-instruction
+    exception (before the privilege check)."""
+    from .simrv import ILLEGAL, RVTrap
+    if c.stateen and c.m.priv < 3 and not c.mstateen[0] & SE_SRMCFG:
+        raise RVTrap(ILLEGAL, insn)
+    if c.m.v:
+        raise RVTrap(VIRTUAL_INSTRUCTION, insn)
+
+
+def _pre_sctrdepth(c: CSRFile, num: int, write: bool, insn: int) -> None:
+    """sctrdepth (11.1.4, 11.4): mstateen0.CTR below M-mode, then V = 1 is a
+    virtual-instruction exception whatever hstateen0.CTR."""
+    from .simrv import ILLEGAL, RVTrap
+    if c.stateen and c.m.priv < 3 and not c.mstateen[0] & SE_CTR:
+        raise RVTrap(ILLEGAL, insn)
+    if c.m.v:
+        raise RVTrap(VIRTUAL_INSTRUCTION, insn)
+
+
+def ctr_state_check(c: CSRFile, insn: int) -> None:
+    """11.4: mstateen0.CTR = 0 makes the CTR state illegal below M-mode;
+    with V = 1, hstateen0.CTR = 0 a virtual-instruction exception."""
+    if not c.stateen:
+        return
+    from .simrv import ILLEGAL, RVTrap
+    if c.m.priv < 3 and not c.mstateen[0] & SE_CTR:
+        raise RVTrap(ILLEGAL, insn)
+    if c.m.v and not c.hstateen[0] & SE_CTR:
+        raise RVTrap(VIRTUAL_INSTRUCTION, insn)
+
+
+def _ctr_entry(c: CSRFile, sel: int, k: int):
+    """sireg``k`` / vsireg``k`` while the select is 0x200-0x2FF (11.2):
+    logical entry sel - 0x200 (sireg4-6 read 0)."""
+    ctr = c.m.ctr
+    x = sel - 0x200
+    return (lambda: ctr.read_entry(x, k)), (lambda v: ctr.write_entry(x, k, v))
+
+
 def _pre_timecmp(c: CSRFile, num: int, write: bool, insn: int) -> None:
     """Sstc 19.1.4 / 19.3, Spike's order: menvcfg.STCE (below M), time's
     counter enables, henvcfg.STCE (V = 1)."""
@@ -1206,6 +1338,11 @@ def _pre_timecmp(c: CSRFile, num: int, write: bool, insn: int) -> None:
 
 _PRE_CHECKS: dict[int, Callable] = {
     0x011: lambda c, num, write, insn: c.sse_check(insn),      # (ssp: 22.2.1)
+    0x181: _pre_srmcfg,                                         # (srmcfg: LF19)
+    0x14E: lambda c, num, write, insn: ctr_state_check(c, insn),     # (LF20, 11.4:
+    0x14F: lambda c, num, write, insn: ctr_state_check(c, insn),     # sctrctl /
+    0x24E: lambda c, num, write, insn: ctr_state_check(c, insn),     # sctrstatus /
+    0x15F: _pre_sctrdepth,                                           # vsctrctl, depth)
     0x10A: _pre_stateen(SE_ENVCFG, index=0),                    # senvcfg
     0x60A: _pre_stateen(SE_ENVCFG, virt=False, index=0),        # henvcfg
     0x61A: _pre_stateen(SE_ENVCFG, virt=False, index=0),
@@ -1316,6 +1453,8 @@ def _ireg_target(c: CSRFile, k: int, level: str):
     (read, write) or None — Smcdeleg's counters (Table 20), the AIA's iprio
     array (0x30-0x3F) and IMSIC file registers (0x70-0xFF; AIA 2.1-2.3)."""
     sel = {"m": c.miselect, "s": c.siselect, "vs": c.vsiselect}[level]
+    if level != "m" and c.ssctr and 0x200 <= sel <= 0x2FF:     # (LF20: 11.2)
+        return _ctr_entry(c, sel, k)
     if level == "s" and c.cdeleg and DELEG_FIRST <= sel <= DELEG_LAST:
         return _deleg_target(c, sel, k)
     return _aia_target(c, k, level, sel)
@@ -1460,6 +1599,8 @@ def _w_mseccfg(c: CSRFile, v: int) -> None:
         new = (new & ~mk) | (v & mk)
     if c.zicfilp:                               # (3.1.19: MLPE)
         new = (new & ~MLPE) | (v & MLPE)
+    if c.smmpm:                                 # (24.3.3: PMM; 01 reserved -> 00, Spike)
+        new = (new & ~PMM) | (0 if v & PMM == 1 << 32 else v & PMM)
     c.mseccfg = new
     m.pmp.mseccfg = new
 
@@ -1529,6 +1670,8 @@ def _w_hstatus(c: CSRFile, v: int) -> None:
     """21.2.1; with Ssaia VGEIN (AIA 3.7): WLRL — a value naming no guest
     interrupt file keeps the old one (Spike)."""
     c.hstatus = (c.hstatus & ~HSTATUS_MASK) | (v & HSTATUS_MASK)
+    if c.ssnpm:                                 # (24.3.1: HUPMM; 01 -> 00, Spike)
+        c.hstatus = (c.hstatus & ~HUPMM) | (0 if v & HUPMM == 1 << 48 else v & HUPMM)
     if c.ssaia:
         g = (v & VGEIN_MASK) >> VGEIN_SHIFT
         im = c.imsic()
@@ -1607,10 +1750,11 @@ CSRS: list[CSR] = [
     # (priv. 3.1.17) with SSEED / USEED (31.5.3)
     CSR(0x015, "seed", lambda c: "zkr" in c.m.extensions, lambda c: _seed(c),
         lambda c, v: setattr(c, "seed_polls", c.seed_polls + 1)),
-    CSR(0x747, "mseccfg", lambda c: "zkr" in c.m.extensions or c.smepmp or c.zicfilp,
+    CSR(0x747, "mseccfg", lambda c: "zkr" in c.m.extensions or c.smepmp or c.zicfilp
+        or "smmpm" in c.m.extensions,
         lambda c: c.mseccfg & c.m.amask, _w_mseccfg),
-    CSR(0x757, "mseccfgh", lambda c: ("zkr" in c.m.extensions or c.smepmp or c.zicfilp)
-        and c.m.xlen == 32,
+    CSR(0x757, "mseccfgh", lambda c: ("zkr" in c.m.extensions or c.smepmp or c.zicfilp
+                                      or "smmpm" in c.m.extensions) and c.m.xlen == 32,
         lambda c: 0, lambda c, v: None),
     CSR(0xC00, "cycle", _always, _counter("mcycle", "")),
     CSR(0xC01, "time", _always, _counter("time", "")),
@@ -1627,6 +1771,8 @@ CSRS: list[CSR] = [
     CSR(0x100, "sstatus", _s, CSRFile.sstatus_value,
         lambda c, v: c.write_mstatus(v, c.sstatus_mask())),
     CSR(0x104, "sie", _s, _r_sie, _wlo(_w_sie)),
+    CSR(0x181, "srmcfg", lambda c: c.ssqosid, _attr("srmcfg"),
+        lambda c, v: setattr(c, "srmcfg", v & SRMCFG_MASK)),    # (Ssqosid 18.1: WARL)
     CSR(0x105, "stvec", _s, _attr("stvec"), _w_tvec("stvec")),
     CSR(0x106, "scounteren", _s, _attr("scounteren"), _set("scounteren", CSRFile.counter_mask)),
     CSR(0x10A, "senvcfg", _s, lambda c: c.senv(), _w_envcfg("senvcfg", "s", "")),
@@ -1634,6 +1780,16 @@ CSRS: list[CSR] = [
     CSR(0x120, "scountinhibit", lambda c: c.cdeleg, lambda c: c.mcounteren & c.mcountinhibit,
         _w_scountinhibit),
     # Sstc (19.1.1)
+    CSR(0x14E, "sctrctl", lambda c: c.ssctr, lambda c: c.m.ctr.read_ctrl("s"),
+        lambda c, v: c.m.ctr.write_ctrl("s", v)),               # (LF20: 11.1.2)
+    CSR(0x14F, "sctrstatus", lambda c: c.ssctr, lambda c: c.m.ctr.read_status(),
+        lambda c, v: c.m.ctr.write_status(v)),                  # (11.1.5)
+    CSR(0x15F, "sctrdepth", lambda c: c.ssctr, lambda c: c.m.ctr.read_depth(),
+        lambda c, v: c.m.ctr.write_depth(v)),                   # (11.1.4)
+    CSR(0x24E, "vsctrctl", lambda c: c.ssctr and c.has_h, lambda c: c.m.ctr.read_ctrl("vs"),
+        lambda c, v: c.m.ctr.write_ctrl("vs", v)),              # (11.1.3)
+    CSR(0x34E, "mctrctl", lambda c: c.smctr, lambda c: c.m.ctr.read_ctrl("m"),
+        lambda c, v: c.m.ctr.write_ctrl("m", v)),               # (11.1.1)
     CSR(0x14D, "stimecmp", lambda c: c.sstc, _half(_attr("stimecmp"), ""),
         _w64("stimecmp", lambda c: M64, "")),
     CSR(0x15D, "stimecmph", lambda c: c.sstc and c.m.xlen == 32, lambda c: c.stimecmp >> 32,
@@ -1696,7 +1852,8 @@ CSRS: list[CSR] = [
     CSR(0x244, "vsip", _h, _r_vsip, _wlo(_w_vsip)),
     CSR(0x280, "vsatp", _h, _attr("vsatp"), _w_vsatp),
     CSR(0x34A, "mtinst", _h, _attr("mtinst"), _set("mtinst")),
-    CSR(0x34B, "mtval2", _h, _attr("mtval2"), _set("mtval2")),
+    CSR(0x34B, "mtval2", lambda c: c.has_h or c.ssdbltrp, _attr("mtval2"),
+        _set("mtval2")),                        # (Ssdbltrp: 12.1.1.5; Spike)
     # -- machine (priv. 3.1) --
     CSR(0xF11, "mvendorid", _always, lambda c: 0),
     CSR(0xF12, "marchid", _always, lambda c: 0),

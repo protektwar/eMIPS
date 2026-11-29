@@ -275,9 +275,11 @@ class Program:
         mstatus.FS = Initial (the F / D registers usable, as a MIPS boot
         sets CU1) and, with a vector unit, mstatus.VS = Initial (LF6: the
         vector registers usable, 30.3.2) and, with Smrnmi, mnstatus.NMIE = 1
-        (LF8: interrupts possible, priv. 8.3 leaves it to the boot code);
-        without it the hart stays in its reset state (priv. 3.4: FS / VS
-        Off, sp / gp 0, NMIE 0) with the program at the reset vector."""
+        (LF8: interrupts possible, priv. 8.3 leaves it to the boot code)
+        and, with Smdbltrp, mstatus.MDT = 0 (LF17: else the first trap is a
+        double trap — OpenSBI clears it the same way); without it the hart
+        stays in its reset state (priv. 3.4: FS / VS Off, sp / gp 0, NMIE 0,
+        MDT 1) with the program at the reset vector."""
         if not getattr(machine, "rv", False) or machine.arch != self.arch:
             raise ValueError(f"a {self.arch} program needs a {self.arch} core")
         for a, b in self.image.items():
@@ -298,6 +300,9 @@ class Program:
         if machine.csrs.smrnmi:
             from .rvcsr import NMIE
             machine.csrs.mnstatus |= NMIE
+        if machine.csrs.smdbltrp:
+            from .rvcsr import MDT
+            machine.csrs.mstatus &= ~(1 << MDT)
 
     def load(self, machine, *, boot: bool = True) -> None:
         """Copy the image into ``machine`` and point its PC at the entry.

@@ -110,6 +110,9 @@ D = Fmt("D", 11, 52)
 #: binary16 and binary128 (MSA's halves; RISC-V's Zfh and Q)
 H = Fmt("H", 5, 10)
 Q = Fmt("Q", 15, 112)
+#: BF16 (RISC-V's Zfbfmin / Zvfbfmin / Zvfbfwma, LF21): binary32's exponent,
+#: a 7-bit fraction
+BF16 = Fmt("BF16", 8, 7)
 
 
 # ------------------------------------------------------------ classification

@@ -738,6 +738,18 @@ file — <code>strlib.asm:14</code> — for <code>break</code>, <code>until</cod
 <td>RISC-V with Zicfilp / Zicfiss (<a href="02-writing-programs.html#232-risc-v-control-flow-integrity-landing-pads-and-a-shadow-stack">Phase 2, 2.32</a>): ELP (is a landing pad expected next?), the modes that enforce landing pads, the xPELP bits set, <code>ssp</code> and the modes whose shadow stack is active</td>
 </tr>
 <tr>
+<td><code>ctr</code></td>
+<td>RISC-V with Smctr / Ssctr (<a href="02-writing-programs.html#239-risc-v-control-transfer-records">Phase 2, 2.39</a>): the modes that record, the depth, WRPTR, FROZEN and RAS emulation, and the records youngest first — source -&gt; target, the transfer type, the elapsed cycles</td>
+</tr>
+<tr>
+<td><code>pm</code></td>
+<td>RISC-V with pointer masking (<a href="02-writing-programs.html#238-risc-v-pointer-masking-tags-in-pointers">Phase 2, 2.38</a>): each mode's PMLEN (<code>mseccfg</code> / <code>menvcfg</code> / <code>senvcfg</code> / <code>henvcfg</code>.PMM, <code>hstatus.HUPMM</code>) and how an address is masked in the current mode (zero- or sign-extended, or not at all under MXR)</td>
+</tr>
+<tr>
+<td><code>dbltrp</code></td>
+<td>RISC-V with Smdbltrp / Ssdbltrp (<a href="02-writing-programs.html#237-risc-v-double-traps">Phase 2, 2.37</a>): <code>mstatus.MDT</code> (and what a trap into M-mode would do now: the RNMI handler or a critical error), <code>menvcfg.DTE</code> / <code>henvcfg.DTE</code> with <code>sstatus.SDT</code> / <code>vsstatus.SDT</code>, <code>dcsr.cetrig</code>, and the trap that put the hart in the critical-error state</td>
+</tr>
+<tr>
 <td><code>aia</code></td>
 <td>RISC-V with the AIA (<a href="02-writing-programs.html#231-risc-v-interrupts-as-memory-writes-the-aia">Phase 2, 2.31</a>): <code>mtopi</code> / <code>stopi</code> / <code>vstopi</code> (the interrupt each level would take and its IPRIO), <code>mvien</code> / <code>mvip</code>, <code>hvien</code> / <code>hvictl</code> / <code>hviprio</code>, the iprio arrays' non-zero numbers, the hart's IMSIC — each interrupt file's <code>eidelivery</code>, <code>eithreshold</code>, <code>topei</code>, pending and enabled identities — and the APLIC's delivery mode</td>
 </tr>
@@ -1647,7 +1659,7 @@ be read: a script can check a folder of programs,
 </tr>
 <tr>
 <td><code>$f2 == 0x3e99999a</code>, <code>$f2.s == 0.3</code>, <code>$f4.d == 2.5</code>, <code>float[LOC]</code>, <code>double[LOC]</code></td>
-<td>an FPU register's bits, or the single / double it (or memory) holds — the number is rounded to that format first</td>
+<td>an FPU register's bits, or the single / double it (or memory) holds — the number is rounded to that format first (RISC-V: also <code>.h</code>, <code>.q</code> and <code>.bf</code>, a BF16)</td>
 </tr>
 <tr>
 <td><code>$w3 == 0x...</code>, <code>$w3.w[2] == 12</code>, <code>$w3.h[7] &lt; 0</code>, <code>$w1.d[1].f == 2.5</code>, <code>msacsr == 0</code></td>

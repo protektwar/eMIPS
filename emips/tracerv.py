@@ -39,6 +39,8 @@ _TRACKED = (("mstatus", "mstatus"), ("mtvec", "mtvec"), ("mepc", "mepc"),
             ("vsstatus", "vsstatus"), ("vstvec", "vstvec"), ("vsepc", "vsepc"),
             ("vscause", "vscause"), ("vstval", "vstval"), ("vsscratch", "vsscratch"),
             ("vsatp", "vsatp"),
+            # Ssqosid's (LF19: ch. 18)
+            ("srmcfg", "srmcfg"),
             # Smrnmi's (priv. 8.2: an RNMI / MNRET changes them)
             ("mnstatus", "mnstatus"), ("mnepc", "mnepc"), ("mncause", "mncause"),
             # Zicfilp's landing-pad state, Zicfiss's ssp (LF10: unpriv. ch. 33)
@@ -458,6 +460,11 @@ def _operands(v: RVView, i, pc: int, before, after, log, mask: int, nxt: int | N
         base = x(f["rs1"])
         addr = (base + f.get("imm", 0)) & mask
         ent = next((e for e in log if e[1] == addr), None)
+        pm = ""
+        if ent is None and log:                 # (LF18: the access went to the masked
+            ent = log[0]                        # address — observed in the log)
+            pm = f"pointer masking: 0x{addr:x} -> 0x{ent[1]:x}; "
+            addr = ent[1]
         tr = ent[-1] if ent is not None else None
         v.address = AddressView(Operand("rs1", base, src(f["rs1"])), f.get("imm", 0), addr,
                                 size, "load" if name in _LOADS else "store",
@@ -469,7 +476,7 @@ def _operands(v: RVView, i, pc: int, before, after, log, mask: int, nxt: int | N
                                 bool(tr is not None and tr.cca != 2), addr % size == 0,
                                 tr.pa if tr is not None else None,
                                 tr.cca if tr is not None else None,
-                                tr.how if tr is not None else "")
+                                pm + (tr.how if tr is not None else ""))
     elif name.startswith("cbo.") and "_cmo" in v.__dict__:     # (unpriv. 19.6: the block)
         (block, pa, cca), note = v.__dict__.pop("_cmo")
         base = x(f["rs1"])

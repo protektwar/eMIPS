@@ -1391,6 +1391,13 @@ and <code>mnstatus</code>, and goes to the RNMI handler (<code>--rv-rnmi</code>)
 while <code>mnstatus.NMIE</code> = 0 every interrupt waits and an M-mode exception
 goes to the RNMI exception handler.  Interrupt 13 (Sscofpmf) is a counter that
 wrapped: its <code>mhpmevent</code> has OF set.</p>
+<p>With <strong>Ssdbltrp</strong> (<a href="02-writing-programs.html#237-risc-v-double-traps">Phase
+2, 2.37</a>) exception 16 is a <em>double trap</em>: a trap into S- or VS-mode
+while <code>sstatus.SDT</code> / <code>vsstatus.SDT</code> was 1, delivered into
+M-mode instead (never delegated); <code>mtval2</code> holds the cause it
+replaced.  With <strong>Smdbltrp</strong> a trap into M-mode while
+<code>mstatus.MDT</code> = 1 has no code: the RNMI handler takes it (Smrnmi), or
+the hart stops — <code>critical error at ...</code>.</p>
 <p>With <strong>Zicfilp / Zicfiss</strong> (<a href="02-writing-programs.html#232-risc-v-control-flow-integrity-landing-pads-and-a-shadow-stack">Phase
 2, 2.32</a>) exception 18 is a <em>software check</em>: <code>mtval</code> 2 = a
 landing-pad fault (an indirect jump's target is no 4-byte aligned

@@ -1294,6 +1294,50 @@ class Debugger(cmd.Cmd):
         for line in lines:
             self.say(line)
 
+    def do_ctr(self, arg: str) -> None:
+        """ctr   RISC-V with Smctr / Ssctr (control transfer records): which modes
+        record, the depth, WRPTR, FROZEN, and the records, youngest first
+        (source -> target, the transfer type, the elapsed cycles)"""
+        self._need_program()
+        m = self.s.machine
+        if not m.rv:
+            raise CliError("ctr is a RISC-V command (control transfer records)")
+        if m.ctr is None:
+            raise CliError("this hart has no control transfer records (--rv-ext ..._smctr)")
+        for line in m.ctr.lines():
+            self.say(line)
+
+    def do_pm(self, arg: str) -> None:
+        """pm   RISC-V with pointer masking (Smmpm / Smnpm / Ssnpm): each mode's
+        PMLEN (the PMM fields) and how an address is masked now"""
+        self._need_program()
+        m = self.s.machine
+        if not m.rv:
+            raise CliError("pm is a RISC-V command (pointer masking)")
+        from . import sessionrv
+        lines = sessionrv.pointer_masking_lines(m)
+        if not lines:
+            raise CliError("this hart has no pointer masking (--arch rv64 --rv-ext ..._smmpm_"
+                           "smnpm_ssnpm)")
+        for line in lines:
+            self.say(line)
+
+    def do_dbltrp(self, arg: str) -> None:
+        """dbltrp   RISC-V with Smdbltrp / Ssdbltrp (double traps): mstatus.MDT,
+        sstatus / vsstatus.SDT with the DTE enables, dcsr.cetrig and the
+        critical-error state"""
+        self._need_program()
+        m = self.s.machine
+        if not m.rv:
+            raise CliError("dbltrp is a RISC-V command (double traps)")
+        from . import sessionrv
+        lines = sessionrv.double_trap_lines(m)
+        if not lines:
+            raise CliError("this hart has neither Smdbltrp nor Ssdbltrp (--rv-ext ..._smdbltrp_"
+                           "ssdbltrp)")
+        for line in lines:
+            self.say(line)
+
     def do_aia(self, arg: str) -> None:
         """aia   RISC-V with Smaia / Ssaia (the AIA): mtopi / stopi / vstopi
         (which interrupt each level would take and its IPRIO), mvien / mvip,

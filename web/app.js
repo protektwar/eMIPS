@@ -3,6 +3,82 @@
 // return the state as JSON.  Every call is asynchronous: the page never waits.
 "use strict";
 
+// -- translations ------------------------------------------------------------------------
+// The window's Qt Linguist files (emips/gui/translations/emips_CODE.ts, the page's own
+// strings in them too: tools/extract_gui_strings.py) — the site has them under i18n/ with
+// languages.json.  The function _ gives a text in the chosen language, its {name}s filled
+// in from its second argument (as the window's tr(...).format); N_ marks a text that is
+// translated where it is shown.  English is the source: no file.
+let translation = {};
+const N_ = (text) => text;
+function _(text, vars) {
+  let s = translation[text] || text;
+  if (vars) s = s.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m));
+  return s;
+}
+// the static page: every text and every title / placeholder / aria-label with a
+// translation (index.html needs no marks: the extraction reads the same nodes)
+const I18N_ATTRS = ["title", "placeholder", "aria-label"];
+function translateDocument(root) {
+  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => (["SCRIPT", "STYLE", "CODE", "TEXTAREA", "PRE"].includes(n.parentNode.nodeName)
+      ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT) });
+  const nodes = [];
+  while (walk.nextNode()) nodes.push(walk.currentNode);
+  for (const n of nodes) {
+    const key = n.nodeValue.trim().replace(/\s+/g, " ");
+    if (key && translation[key]) n.nodeValue = n.nodeValue.replace(n.nodeValue.trim(), translation[key]);
+  }
+  for (const e of root.querySelectorAll("*")) {
+    for (const a of I18N_ATTRS) {
+      const v = e.getAttribute(a);
+      if (v && translation[v.replace(/\s+/g, " ")]) e.setAttribute(a, translation[v.replace(/\s+/g, " ")]);
+    }
+    if (e.label && e.tagName === "OPTGROUP" && translation[e.label]) e.label = translation[e.label];
+  }
+}
+function chosenLanguage(languages) {
+  const saved = localStorage.getItem("emips.language");
+  if (saved && (saved === "en" || languages.some((l) => l.code === saved))) return saved;
+  for (const want of navigator.languages || [navigator.language || "en"]) {
+    const base = String(want).toLowerCase().split("-")[0];
+    const hit = languages.find((l) => l.code.toLowerCase() === want.toLowerCase().replace("-", "_"))
+      || languages.find((l) => l.code.toLowerCase().split("_")[0] === base);
+    if (hit) return hit.code;
+    if (base === "en") return "en";
+  }
+  return "en";
+}
+async function loadLanguage() {             // (before anything is shown)
+  let languages = [];
+  try { languages = await (await fetch("i18n/languages.json")).json(); } catch (e) { languages = []; }
+  const pick = $("language");
+  if (languages.length) {
+    pick.add(new Option("English", "en"));
+    for (const l of languages) pick.add(new Option(l.name, l.code));
+    $("languageLabel").hidden = false;
+  }
+  const code = chosenLanguage(languages);
+  pick.value = code;
+  pick.addEventListener("change", () => {   // (the window too: the next start)
+    localStorage.setItem("emips.language", pick.value);
+    location.reload();
+  });
+  if (code === "en") return;
+  try {
+    const xml = new DOMParser().parseFromString(await (await fetch(`i18n/emips_${code}.ts`)).text(),
+                                                "application/xml");
+    for (const m of xml.querySelectorAll("message")) {
+      const src = m.querySelector("source"), tr = m.querySelector("translation");
+      if (!src || !tr || ["obsolete", "vanished"].includes(tr.getAttribute("type"))) continue;
+      if (tr.textContent.trim()) translation[src.textContent] = tr.textContent;
+    }
+  } catch (e) { translation = {}; }
+  document.documentElement.lang = code.replace("_", "-");
+  translateDocument(document.body);
+  document.title = _(document.title);
+}
+
 const $ = (id) => document.getElementById(id);
 const ui = {
   status: $("status"), programs: $("programs"), release: $("release"), mode: $("mode"),
@@ -27,9 +103,10 @@ const ui = {
   checksHint: $("checksHint"),
 };
 // the window's layout: three groups of tabs (Console's, the registers', the views')
-const PANE_TITLES = { special: "PC / CP0", fpu: "FPU", dsp: "DSP", msa: "MSA", vector: "Vector",
-  interrupts: "Interrupts", debug: "Debug", caches: "Caches", tlb: "TLB", counters: "Counters",
-  trace: "Trace", board: "Board", system: "System", mt: "MT", tools: "Tools" };
+const PANE_TITLES = { special: N_("PC / CP0"), fpu: N_("FPU"), dsp: N_("DSP"), msa: N_("MSA"),
+  vector: N_("Vector"), interrupts: N_("Interrupts"), debug: N_("Debug"), caches: N_("Caches"),
+  tlb: N_("TLB"), counters: N_("Counters"), trace: N_("Trace"), board: N_("Board"),
+  system: N_("System"), mt: N_("MT"), tools: N_("Tools") };
 const REG_PANES = ["special", "fpu"];
 const RIGHT_PANES = ["dsp", "msa", "vector", "interrupts", "debug", "caches", "tlb", "counters",
   "trace", "board", "system", "mt", "tools"];
@@ -76,7 +153,8 @@ function answered(m) {
     return;
   }
   if (m.type === "checks") {                 // a check in progress
-    setStatus(`checking… run ${m.state.run} of ${m.state.runs}, ${m.state.steps} steps`);
+    setStatus(_("checking… run {run} of {runs}, {steps} steps",
+                { run: m.state.run, runs: m.state.runs, steps: m.state.steps }));
     fillChecks(m.state);
     return;
   }
@@ -114,9 +192,10 @@ async function act(method, ...args) {       // a button's call, its state shown
 
 async function boot() {
   const t0 = performance.now();
+  await loadLanguage();
   worker = new Worker("worker.js", { type: "module" });
   worker.onmessage = (e) => answered(e.data);
-  worker.onerror = (e) => setStatus("could not start: " + e.message);
+  worker.onerror = (e) => setStatus(_("could not start: {error}", { error: e.message }));
   const [{ version }, list] = await Promise.all([
     call("boot"), fetch("programs.json").then((r) => r.json())]);
   schema = await call("settings_schema");
@@ -128,7 +207,9 @@ async function boot() {
   markSettings();
   programs = list;
   fillPrograms();
-  setStatus(`eMIPS ${version} ready (${((performance.now() - t0) / 1000).toFixed(1)} s)`);
+  $("version").textContent = `v${version}`;   // (the running eMIPS: build_site wrote it too)
+  setStatus(_("eMIPS {version} ready ({seconds} s)",
+              { version, seconds: ((performance.now() - t0) / 1000).toFixed(1) }));
   for (const [name, text] of Object.entries(companions)) await call("save", name, text);
   if (await openSharedLink()) {             // (a link with a program in it: that one)
     document.body.dataset.ready = "1";
@@ -150,12 +231,12 @@ async function keepOffline() {
   const note = $("offline");
   if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
   try {
-    if (!navigator.serviceWorker.controller) note.textContent = "saving eMIPS in this browser for offline use…";
+    if (!navigator.serviceWorker.controller) note.textContent = _("saving eMIPS in this browser for offline use…");
     await navigator.serviceWorker.register("../sw.js", { scope: "../" });
     await navigator.serviceWorker.ready;    // (installed: everything it keeps is kept)
-    note.textContent = navigator.onLine ? "✓ works offline" : "offline — eMIPS keeps working";
-    note.title = "This page, Python and the guide are kept in this browser: eMIPS works "
-      + "without a network. A new version is fetched when you are online.";
+    note.textContent = navigator.onLine ? _("✓ works offline") : _("offline — eMIPS keeps working");
+    note.title = _("This page, Python and the guide are kept in this browser: eMIPS works "
+      + "without a network. A new version is fetched when you are online.");
     document.body.dataset.offline = "1";
   } catch {
     note.textContent = "";
@@ -163,24 +244,24 @@ async function keepOffline() {
 }
 
 window.addEventListener("offline", () => {
-  if (document.body.dataset.offline) $("offline").textContent = "offline — eMIPS keeps working";
+  if (document.body.dataset.offline) $("offline").textContent = _("offline — eMIPS keeps working");
 });
 window.addEventListener("online", () => {
-  if (document.body.dataset.offline) $("offline").textContent = "✓ works offline";
+  if (document.body.dataset.offline) $("offline").textContent = _("✓ works offline");
 });
 
 function fillPrograms() {
   ui.programs.innerHTML = "";
   if (shared) {
     const og = document.createElement("optgroup");
-    og.label = "Shared with you (a link)";
+    og.label = _("Shared with you (a link)");
     og.appendChild(new Option(shared.n, SHARED + shared.n));
     ui.programs.appendChild(og);
   }
   const names = Object.keys(mine).sort();
   if (names.length) {
     const og = document.createElement("optgroup");
-    og.label = "My programs (in this browser)";
+    og.label = _("My programs (in this browser)");
     for (const n of names) og.appendChild(new Option(n, MINE + n));
     ui.programs.appendChild(og);
   }
@@ -210,7 +291,7 @@ async function openProgram(path) {
   const isShared = path.startsWith(SHARED);
   const text = own ? mine[path.slice(MINE.length)] ?? null
     : isShared ? (shared && SHARED + shared.n === path ? shared.t : null) : await fetchText(path);
-  if (text === null) { showMessages([`could not load ${path}`], false); return; }
+  if (text === null) { showMessages([_("could not load {path}", { path })], false); return; }
   for (const f of item.files || []) {
     const companion = await fetchText(f);
     if (companion !== null) await call("save", f.split("/").pop(), companion);
@@ -283,11 +364,11 @@ async function sharePrompt() {
   countEvent("share");
   $("shareLink").value = link;
   $("shareNote").textContent = link.length > SHARE_WARN
-    ? `A long link (${link.length} characters): some mail and chat programs cut links this `
-      + "long — Save to disk… and send the file instead if it arrives broken."
-    : link.includes("#p=") ? "The link holds the program (with its # check: lines), the "
+    ? _("A long link ({n} characters): some mail and chat programs cut links this "
+        + "long — Save to disk… and send the file instead if it arrives broken.", { n: link.length })
+    : link.includes("#p=") ? _("The link holds the program (with its # check: lines), the "
       + "Settings, the release and the mode. Whoever opens it gets a copy: your program is "
-      + "never changed." : "The program is unchanged: the link opens it from the site.";
+      + "never changed.") : _("The program is unchanged: the link opens it from the site.");
   $("shareCopied").textContent = "";
   $("shareDialog").showModal();
   $("shareLink").select();
@@ -299,9 +380,10 @@ async function openSharedLink() {
   let got;
   try {
     got = JSON.parse(await deflate(m[1], true));
-    if (typeof got.t !== "string") throw new Error("no program in it");
+    if (typeof got.t !== "string") throw new Error(_("no program in it"));
   } catch (e) {
-    showMessages([`this link does not hold a program (${e.message}): it was cut, or changed`],
+    showMessages([_("this link does not hold a program ({error}): it was cut, or changed",
+                    { error: e.message })],
                  false);
     return false;
   }
@@ -318,8 +400,8 @@ async function openSharedLink() {
   loadedText = ui.source.value;            // (confirmed above: nothing to lose)
   await openProgram(SHARED + name);
   const set = Object.keys(settings).length || got.r || got.m;
-  showMessages([`${name}: shared with you by a link — Save keeps a copy in this browser`
-                + (set ? "; the Settings, the release and the mode are the link's" : "")]);
+  showMessages([_("{name}: shared with you by a link — Save keeps a copy in this browser", { name })
+                + (set ? _("; the Settings, the release and the mode are the link's") : "")]);
   return true;
 }
 
@@ -338,13 +420,14 @@ function countEvent(name) {
 function markUnsaved() {
   const dirty = ui.source.value !== loadedText;
   ui.file.textContent = program.name + (dirty ? " •" : "");
-  ui.file.title = (dirty ? "not saved (Save keeps it in this browser)" : "")
-    + (diskHandle ? `${dirty ? "; " : ""}on your computer: ${diskHandle.name}` : "");
+  ui.file.title = (dirty ? _("not saved (Save keeps it in this browser)") : "")
+    + (diskHandle ? (dirty ? "; " : "") + _("on your computer: {name}", { name: diskHandle.name })
+       : "");
 }
 
 function confirmDiscard() {
   return ui.source.value === loadedText || !program.path
-    || confirm(`${program.name} has changes that are not saved. Leave them?`);
+    || confirm(_("{name} has changes that are not saved. Leave them?", { name: program.name }));
 }
 
 function keepMine() {
@@ -381,8 +464,8 @@ async function saveProgram() {
       disk = ` (not on your computer: ${e.message})`;
     }
   }
-  showMessages([own ? `saved ${name} in this browser${disk}`
-                    : `saved as My programs / ${name} (the original is unchanged)`]);
+  showMessages([own ? _("saved {name} in this browser", { name }) + disk
+                    : _("saved as My programs / {name} (the original is unchanged)", { name })]);
 }
 
 const NEW_PROGRAM = `# My program.  Check (F8) runs it and tests the "# check:" lines.
@@ -438,7 +521,7 @@ const handleDel = (name) => idb("readwrite", (st) => st.delete(name)).catch(() =
 async function writeDisk(handle, text) {
   if (handle.queryPermission && await handle.queryPermission({ mode: "readwrite" }) !== "granted"
       && await handle.requestPermission({ mode: "readwrite" }) !== "granted") {
-    throw new Error("the browser was not allowed to write the file");
+    throw new Error(_("the browser was not allowed to write the file"));
   }
   const w = await handle.createWritable();
   await w.write(text);
@@ -456,21 +539,21 @@ function downloadText(name, text) {
 async function saveToDisk() {
   if (!window.showSaveFilePicker) {        // (no file access: the browser's Downloads)
     downloadText(program.name, ui.source.value);
-    showMessages([`downloaded ${program.name} (your browser puts it in its Downloads `
-                  + "folder; Open… reads it back)"]);
+    showMessages([_("downloaded {name} (your browser puts it in its Downloads "
+                    + "folder; Open… reads it back)", { name: program.name })]);
     return;
   }
   let handle;
   try {
     handle = await window.showSaveFilePicker({ suggestedName: program.name, types: DISK_TYPES });
   } catch (e) {
-    if (e.name !== "AbortError") showMessages([`could not save: ${e.message}`], false);
+    if (e.name !== "AbortError") showMessages([_("could not save: {error}", { error: e.message })], false);
     return;
   }
   try {
     await writeDisk(handle, ui.source.value);
   } catch (e) {
-    showMessages([`could not save ${handle.name}: ${e.message}`], false);
+    showMessages([_("could not save {name}: {error}", { name: handle.name, error: e.message })], false);
     return;
   }
   if (!(program.path || "").startsWith(MINE) || program.name !== handle.name) {
@@ -494,11 +577,11 @@ async function saveToDisk() {
   loadedText = ui.source.value;
   markUnsaved();
   enable(ready);
-  showMessages([`saved ${handle.name} on your computer (Save writes it again)`]);
+  showMessages([_("saved {name} on your computer (Save writes it again)", { name: handle.name })]);
 }
 
 async function deleteProgram() {
-  if (!program.path.startsWith(MINE) || !confirm(`Delete ${program.name} from this browser?`)) return;
+  if (!program.path.startsWith(MINE) || !confirm(_("Delete {name} from this browser?", { name: program.name }))) return;
   delete mine[program.name];
   await handleDel(program.name);            // (the file on the computer stays)
   keepMine();
@@ -515,7 +598,7 @@ async function openFromDisk() {
   try {
     [handle] = await window.showOpenFilePicker();
   } catch (e) {
-    if (e.name !== "AbortError") showMessages([`could not open: ${e.message}`], false);
+    if (e.name !== "AbortError") showMessages([_("could not open: {error}", { error: e.message })], false);
     return;
   }
   await openLocalFile(await handle.getFile(), handle);
@@ -539,8 +622,8 @@ async function openLocalFile(file, handle = null) {
     companions[file.name] = text;
     localStorage.setItem("emips.files", JSON.stringify(companions));
     await call("save", file.name, text);
-    showMessages([`${file.name}: kept for programs to read (--file ${file.name}, `
-                  + `--disk ${file.name}); assemble again to use it`]);
+    showMessages([_("{name}: kept for programs to read (--file {name}, --disk {name}); "
+                    + "assemble again to use it", { name: file.name })]);
   }
 }
 
@@ -631,7 +714,7 @@ function buildPaneTabs() {
     b.id = `tab-pane-${name}`;
     b.setAttribute("aria-controls", `panel-pane-${name}`);
     b.setAttribute("aria-selected", "false");
-    b.textContent = PANE_TITLES[name];
+    b.textContent = _(PANE_TITLES[name]);
     b.addEventListener("click", () => showTab(`pane-${name}`));
     bar.insertBefore(b, before);
     const p = document.createElement("div");
@@ -652,7 +735,7 @@ function fillMemory(mem) {
   const head = ui.memory.tHead, body = ui.memory.tBodies[0];
   if (mem.error) { head.innerHTML = ""; body.innerHTML = `<tr><td>${mem.error}</td></tr>`; return; }
   ui.memDoublesLabel.hidden = !mem.wide || ui.memBytes.checked;
-  head.innerHTML = "<tr><th>address</th>" + mem.heads.map((h) => `<th>${h}</th>`).join("") + "</tr>";
+  head.innerHTML = `<tr><th>${_("address")}</th>` + mem.heads.map((h) => `<th>${h}</th>`).join("") + "</tr>";
   body.innerHTML = mem.rows.map(([addr, cells]) =>
     `<tr><td>${addr}</td>${cells.map((c) => `<td>${escapeHtml(c)}</td>`).join("")}</tr>`).join("");
 }
@@ -713,8 +796,8 @@ async function buildDatapath() {
   for (const [name, x] of Object.entries(L.bars)) {
     const r = svgEl("rect", { x, y: 60, width: 12, height: 680, fill: "var(--dp-bar-fill)",
                               stroke: "var(--dp-bar-stroke)" }, bars);
-    svgEl("title", {}, r).textContent = `${name} pipeline register: holds what the next `
-      + "stage needs, latched at the end of every cycle";
+    svgEl("title", {}, r).textContent = _("{name} pipeline register: holds what the next "
+      + "stage needs, latched at the end of every cycle", { name });
     svgEl("text", { x: x - 18, y: 744, "dominant-baseline": "hanging", "font-size": 8 * PT,
                     fill: "var(--dp-muted)" }, texts, name);
   }
@@ -766,7 +849,8 @@ async function buildDatapath() {
     svgEl("text", { x: x0, y: y0, "text-anchor": "middle", "dominant-baseline": "central",
                     "font-size": 9 * PT, "font-weight": "bold", fill: "var(--dp-badge-text)" },
           grp, String(number));
-    svgEl("title", {}, grp).textContent = `${number}: ${title} (click: what happens inside)`;
+    svgEl("title", {}, grp).textContent = _("{number}: {title} (click: what happens inside)",
+                                            { number, title });
     grp.addEventListener("click", () => showPart(key));
   }
   badges.style.display = $("dpNumbers").checked ? "" : "none";
@@ -779,7 +863,7 @@ async function buildDatapath() {
     x += 62;
   }
   svgEl("text", { x, y: 767, "dominant-baseline": "hanging", "font-size": 8 * PT,
-                  fill: "var(--dp-red)" }, texts, "red: forwarding / stall");
+                  fill: "var(--dp-red)" }, texts, _("red: forwarding / stall"));
   $("datapath").innerHTML = "";
   $("datapath").appendChild(svg);
 }
@@ -862,7 +946,8 @@ async function build24k() {
     const [number, title] = L.numbers[key];
     const hit = svgEl("rect", { x: rx, y: ry, width: rw, height: rh, fill: "transparent",
                                 class: "part", "data-key": key }, regions);
-    svgEl("title", {}, hit).textContent = `${number}: ${title} (click: what happens inside)`;
+    svgEl("title", {}, hit).textContent = _("{number}: {title} (click: what happens inside)",
+                                            { number, title });
     hit.addEventListener("click", () => showPart(key));
     const grp = svgEl("g", { class: "part" }, badges);
     svgEl("circle", { cx: bx, cy: by, r: 11, fill: "var(--dp-red-fill)", stroke: "var(--dp-red)",
@@ -979,8 +1064,9 @@ async function showPart(key) {
   partKey = key;
   const info = await call("part_info", key, Number($("partBit").value) || 0);
   $("partTitle").textContent = info.heading;
-  $("partWhere").textContent = info.instruction ? `In ${info.stage} now: ${info.instruction}`
-    : `${info.stage} holds a bubble`;
+  $("partWhere").textContent = info.instruction
+    ? _("In {stage} now: {instruction}", { stage: info.stage, instruction: info.instruction })
+    : _("{stage} holds a bubble", { stage: info.stage });
   $("partNow").innerHTML = info.now.map((l) => `<li>${escapeHtml(l)}</li>`).join("");
   $("partText").innerHTML = info.html;        // (emips.partlogic's: escaped there)
   $("partInside").textContent = info.inside;
@@ -1102,7 +1188,7 @@ function paneBlock(name, b) {
     frag.appendChild(box);
   } else if (b.kind === "board") {
     const leds = el("div", "leds");
-    leds.append("LEDs ");
+    leds.append(_("LEDs") + " ");
     for (const on of b.leds) leds.appendChild(el("span", on ? "led on" : "led"));
     leds.appendChild(el("span", "malta-display", b.display));
     leds.appendChild(el("span", "", "  " + b.switches));
@@ -1169,7 +1255,7 @@ function paneControl(name, c) {
     span.appendChild(label(c.label, inp));
     if (c.action) {
       const b = document.createElement("button");
-      b.textContent = "Set";
+      b.textContent = _("Set");
       b.addEventListener("click", go);
       span.appendChild(b);
     }
@@ -1265,8 +1351,8 @@ function fillPane(name, p) {
 function fillInstr(d) {
   const box = $("instr");
   if (!d) {
-    box.innerHTML = '<p class="hint">Step to see what happens inside an instruction: its bit '
-      + "fields, the ALU, the address, the branch and what it changed.</p>";
+    box.innerHTML = '<p class="hint">' + escapeHtml(_("Step to see what happens inside an "
+      + "instruction: its bit fields, the ALU, the address, the branch and what it changed.")) + "</p>";
     return;
   }
   if (d.error) { box.textContent = d.error; return; }
@@ -1298,7 +1384,7 @@ const CHART_STAGES = new Set(["IF", "ID", "EX", "MEM", "WB"]);
 function fillChart(chart) {
   ui.chartHint.hidden = chart.rows.length > 0;
   const head = ui.chart.tHead, body = ui.chart.tBodies[0];
-  head.innerHTML = "<tr><th>instruction</th>" + chart.cycles.map((c) => `<th>${c}</th>`).join("") + "</tr>";
+  head.innerHTML = `<tr><th>${_("instruction")}</th>` + chart.cycles.map((c) => `<th>${c}</th>`).join("") + "</tr>";
   body.innerHTML = chart.rows.map(([pc, text, cells]) =>
     `<tr><td class="label">${pc}  ${escapeHtml(text)}</td>` + cells.map((c) => {
       const cls = !c ? "" : c === "--" || c === "xx" ? "stall"
@@ -1325,17 +1411,17 @@ async function checkProgram() {
   showTab("checks", false);
   ui.checks.innerHTML = "";
   ui.checksHint.hidden = true;
-  setStatus("checking…");
+  setStatus(_("checking…"));
   const st = await call("check", program.name, ui.source.value, flags());
   running = false;
   enable(true);
   if (st && st.lines === undefined && !st.error) {
-    setStatus("check stopped");              // (Pause)
+    setStatus(_("check stopped"));           // (Pause)
     return;
   }
   fillChecks(st);
-  setStatus(st.error ? "check: " + st.error.split("\n")[0]
-            : `check: ${st.passed} of ${st.total} passed`);
+  setStatus(st.error ? _("check: {error}", { error: st.error.split("\n")[0] })
+            : _("check: {passed} of {total} passed", { passed: st.passed, total: st.total }));
 }
 
 function fillChecks(st) {
@@ -1348,19 +1434,19 @@ function fillChecks(st) {
     tr.appendChild(td);
     if (line) {
       tr.dataset.line = line;
-      tr.title = `line ${line}`;
+      tr.title = _("line {n}", { n: line });
       tr.addEventListener("click", () => goToLine(line));
     }
     ui.checks.appendChild(tr);
   };
-  if (st.source) add("info", `checks from ${st.source}`, 0);
+  if (st.source) add("info", _("checks from {file}", { file: st.source }), 0);
   for (const [kind, text, line] of st.lines || []) {
-    add(kind, kind === "output" ? `output: ${text}` : text, line);
+    add(kind, kind === "output" ? _("output: {text}", { text }) : text, line);
   }
   if (st.error) add("fail", st.error, 0);
   if (st.total !== undefined) {
     add(st.passed === st.total ? "total pass" : "total fail",
-        `${st.passed} of ${st.total} checks passed`, 0);
+        _("{passed} of {total} checks passed", { passed: st.passed, total: st.total }), 0);
   }
 }
 
@@ -1528,8 +1614,8 @@ function fillFiles(f) {
   ui.fileButtons.innerHTML = "";
   for (const name of f.names) {
     const b = document.createElement("button");
-    b.textContent = `Download ${name}`;
-    b.title = "The file as the run has left it";
+    b.textContent = _("Download {name}", { name });
+    b.title = _("The file as the run has left it");
     b.addEventListener("click", async () => saveBase64(name, await call("file_bytes", name),
                                                        "application/octet-stream"));
     ui.fileButtons.appendChild(b);
@@ -1587,7 +1673,7 @@ function playNote([start, pitch, duration, instrument, volume]) {
 
 function markSettings() {
   ui.settingsBtn.classList.toggle("changed", settingsFlags() !== "");
-  ui.settingsBtn.title = settingsFlags() || "The machine: architecture, core, caches, MMU, board, display ...";
+  ui.settingsBtn.title = settingsFlags() || _("The machine: architecture, core, caches, MMU, board, display ...");
 }
 
 function dialogValues() {
@@ -1620,13 +1706,13 @@ function buildSettings(values) {
         el.checked = !!values[f.dest];
       } else if (f.kind === "choice") {
         el = document.createElement("select");
-        el.add(new Option("(default)", ""));
+        el.add(new Option(_("(default)"), ""));
         for (const c of f.choices) el.add(new Option(c, c));
         el.value = values[f.dest] ?? "";
       } else {
         el = document.createElement("input");
         el.type = "text";
-        el.placeholder = "(default)";
+        el.placeholder = _("(default)");
         el.value = values[f.dest] ?? "";
       }
       el.id = id;
@@ -1689,7 +1775,7 @@ async function run() {
   wakeAudio();
   running = true;
   enable(true);
-  setStatus("running…");
+  setStatus(_("running…"));
   const st = await call("run");            // (slices: states arrive as it goes)
   running = false;
   enable(true);
@@ -1716,7 +1802,7 @@ function render(st, light = false) {
   showMessages(st.messages || [], !!st.loaded);
   enable(st.loaded);
   if (!st.loaded) {
-    setStatus("assembly errors: fix the program, then Assemble");
+    setStatus(_("assembly errors: fix the program, then Assemble"));
     ui.listing.innerHTML = ""; ui.regs.innerHTML = "";
     rows = new Map(); lineOf = new Map(); bpLines = new Set();
     currentLine = null; positionBar(); ui.where.textContent = ""; updateGutter();
@@ -1743,20 +1829,20 @@ function render(st, light = false) {
   ui.input.disabled = !st.needs_input;
   ui.keys.disabled = false;
   if (st.needs_input && !running) ui.input.focus();
-  if (light) { setStatus(`running… ${st.steps} steps`); return; }
+  if (light) { setStatus(_("running… {steps} steps", { steps: st.steps })); return; }
   fillRegs(st);
   markListing(st);
   markLine(st.line);
   bpLines = new Set(st.breakpoints.map((a) => lineOf.get(a)).filter((l) => l));
   updateGutter();
-  const unit = st.pipeline ? "cycles" : "steps";
-  let what = st.halted ? "the program has ended" : st.needs_input ? "waiting for input"
-    : st.stopped === "breakpoint" ? "breakpoint"
-    : st.stopped === "end" ? "the end of the program (its last instruction ran)" : "";
+  const unit = st.pipeline ? _("cycles") : _("steps");
+  let what = st.halted ? _("the program has ended") : st.needs_input ? _("waiting for input")
+    : st.stopped === "breakpoint" ? _("breakpoint")
+    : st.stopped === "end" ? _("the end of the program (its last instruction ran)") : "";
   if (st.error) what = st.error;
   setStatus(`${st.steps} ${unit}${st.pc !== null ? `, pc 0x${st.pc.toString(16).padStart(8, "0")}` : ""}`
             + (what ? ` — ${what}` : ""));
-  ui.where.textContent = st.line ? `line ${st.line}` : "";
+  ui.where.textContent = st.line ? _("line {n}", { n: st.line }) : "";
 }
 
 function fillListing(listing) {
@@ -1847,10 +1933,10 @@ $("shareBtn").addEventListener("click", () => { if (!running) sharePrompt(); });
 $("shareCopy").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText($("shareLink").value);
-    $("shareCopied").textContent = "copied";
+    $("shareCopied").textContent = _("copied");
   } catch {
     $("shareLink").select();
-    $("shareCopied").textContent = "select it and copy (Ctrl+C)";
+    $("shareCopied").textContent = _("select it and copy (Ctrl+C)");
   }
 });
 window.addEventListener("hashchange", () => { if (ready && !running) openSharedLink(); });
@@ -2011,4 +2097,4 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "s" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (!running) saveProgram(); }
 });
 
-boot().catch((e) => { setStatus("could not start: " + e); console.error(e); });
+boot().catch((e) => { setStatus(_("could not start: {error}", { error: e })); console.error(e); });

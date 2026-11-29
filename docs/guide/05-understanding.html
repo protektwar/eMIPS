@@ -3455,6 +3455,167 @@ reports as a store.  <code>ssp</code> must be XLEN-aligned and the memory
 idempotent (not an I/O region), and with <code>satp</code> Bare (below M-mode)
 there are no shadow-stack pages at all: every access faults.  The TLB pane's
 flags show W without R for such a page.</p>
+<h3 id="double-traps-mdt-sdt-and-the-critical-error">Double traps: MDT, SDT and the critical error</h3>
+<p>What <a href="02-writing-programs.html#237-risc-v-double-traps">Phase 2, 2.37</a>'s
+bits do inside the hart (the privileged manual's 3.1.6.2 and 12.1.1.5; Spike
+checks every rule below in every mode):</p>
+<ul>
+<li><strong>Where a trap goes</strong> is decided first (the delegations), then
+the double-trap check: into S-mode with SDT = 1, or into VS-mode with
+<code>vsstatus.SDT</code> = 1, the trap is replaced by exception 16 into M-mode.
+It cannot be delegated (<code>medeleg</code> bit 16 reads 0): S-mode has just
+shown it cannot take a trap.  <code>mtval2</code> gets the replaced trap's
+<code>mcause</code> — an interrupt's too, with its interrupt bit — and
+<code>mepc</code>, <code>mtval</code>, <code>mtinst</code>, <code>MPP</code> /
+<code>MPV</code> what that trap would have written into M-mode.  A double trap in
+VS-mode also lands in M-mode; the hypervisor's firmware hands it on.</li>
+<li><strong>Into M-mode</strong> with MDT = 1, or from M-mode while
+<code>mnstatus.NMIE</code> = 0 (inside the RNMI handler), the trap is unexpected.
+With Smrnmi and NMIE = 1 the RNMI handler gets it like an RNMI: <code>mnepc</code>
+/ <code>mncause</code> hold what <code>mepc</code> / <code>mcause</code> would have
+(an exception: no interrupt bit), <code>mnstatus</code> says M-mode, NMIE = 0 —
+but <code>mtval</code> is lost.  Otherwise the hart stops in the critical-error
+state, with nothing written, the PC on the instruction that trapped; only a
+reset ends it.  With <code>dcsr.cetrig</code> = 1 it enters Debug Mode instead
+(cause 7, extcause 0 "critical error"); resuming returns it to the state, so
+it enters Debug Mode again.</li>
+<li><strong>The enables.</strong> <code>menvcfg.DTE</code> = 0 makes the hart behave
+as if Ssdbltrp were not there: <code>sstatus.SDT</code>, <code>vsstatus.SDT</code>
+and <code>henvcfg.DTE</code> read 0 and no trap sets them.  A write that leaves
+MDT (SDT) at 1 clears MIE (SIE) whatever it writes there: a handler cannot
+enable interrupts while it is still unprotected.</li>
+<li><strong>Returning.</strong> MRET clears MDT; going to U-, VS- or VU-mode it also
+clears <code>sstatus.SDT</code>, and to VU-mode <code>vsstatus.SDT</code>.  SRET
+clears SDT (in VS-mode <code>vsstatus.SDT</code>); executed in M-mode it clears
+MDT as MRET does.  MNRET clears MDT only when it leaves M-mode.</li>
+</ul>
+<p>The register pane's Interrupts tab and the debugger's <code>dbltrp</code> show
+MDT, SDT, DTE, <code>dcsr.cetrig</code> and the trap that caused a critical
+error; the trace shows MDT / SDT in <code>mstatus</code>' changes.  Lab 96 makes
+a handler fault too early.</p>
+<h3 id="pointer-masking-the-ignore-transformation">Pointer masking: the "ignore" transformation</h3>
+<p>What <a href="02-writing-programs.html#238-risc-v-pointer-masking-tags-in-pointers">Phase
+2, 2.38</a>'s switches do (the privileged manual's chapter 24; Spike checks
+every rule below in every mode, with and without paging):</p>
+<ul>
+<li><strong>Which setting.</strong>  The <em>effective</em> mode of the access
+decides: MPRV makes an M-mode load use MPP's (and MPV's) setting, an
+<code>hlv</code> / <code>hsv</code> the guest's (SPVP); in U-mode an
+<code>hlv</code> uses <code>hstatus.HUPMM</code>; <code>hlvx</code> is never
+masked, and neither is any access while MXR is in effect (it reads code as
+data: no tags there).</li>
+<li><strong>Virtual or physical.</strong>  In M-mode and whenever the access's
+<code>satp</code> (a guest's: <code>vsatp</code>) is Bare the address is
+physical: its top PMLEN bits become 0.  With paging it is virtual: they
+become copies of bit 63 - PMLEN, so a tagged user pointer (bit 56 = 0) and a
+tagged kernel pointer (bit 56 = 1) both turn into canonical addresses.
+Without masking a tagged pointer is no valid address: a page fault with
+paging, an access fault beyond the physical space.</li>
+<li><strong>Everything that accesses memory explicitly</strong>: loads and stores of
+every size (the FPU's too), the AMOs, LR / SC (the reservation is on the
+masked address: an LR and an SC through two tags of one pointer pair), the
+vector unit's, the shadow stack's, the cache-block operations, misaligned
+accesses (each byte as if masked alone).  A trap's <code>xtval</code> gets the
+masked address; the address triggers compare it; the trace's address view
+shows it ("pointer masking: 0x... -&gt; 0x...").</li>
+<li><strong>The fields</strong> are WARL: the reserved PMM <code>01</code> is
+written as <code>00</code>; on RV32 they read 0.  No SFENCE.VMA is needed after
+changing them: masking happens before translation, the TLB never sees a
+tag.</li>
+</ul>
+<p>The register pane's Interrupts tab and the debugger's <code>pm</code> list
+each mode's PMLEN and how the current mode masks.  Lab 97 checks tags in
+software.</p>
+<h3 id="qos-identifiers-and-software-pte-bits">QoS identifiers and software PTE bits</h3>
+<p>Two small supervisor extensions (<code>--rv-ext ..._ssqosid_svrsw60t59b</code>):</p>
+<ul>
+<li><strong>Ssqosid</strong> (the privileged manual's chapter 18) adds
+<code>srmcfg</code> (CSR 0x181): a Resource Control ID (bits 11:0) and a
+Monitoring Counter ID (27:16) that go with every memory request of the hart, so
+that shared caches and memory controllers can give each workload its share
+and count what it uses.  With Smstateen, <code>mstateen0</code> bit 55 must be 1
+for S-mode to reach it; with V = 1 every access is a virtual-instruction
+exception (a hypervisor emulates it for its guests).  eMIPS keeps the IDs
+(they show in the trace and the register pane) but its caches have no
+capacity or bandwidth controllers, so they change no timing.  GNU as 2.42 has
+no name for the CSR: write <code>csrw 0x181, t0</code>.</li>
+<li><strong>Svrsw60t59b</strong> (the 20261127 manual's 7.6, RV64) gives bits 60:59
+of every Sv39-Sv57 PTE — and of the G-stage's — to the operating system,
+which keeps its own flags there (Linux's "soft dirty" or "user fault"
+bits).  Without it they are reserved: a PTE with either set is a page fault
+(a guest-page fault in the G-stage); the other reserved bits, 58:54, still
+are.</li>
+</ul>
+<h3 id="control-transfer-records-inside">Control transfer records inside</h3>
+<p>What <a href="02-writing-programs.html#239-risc-v-control-transfer-records">Phase
+2, 2.39</a>'s buffer records, by the privileged manual's chapter 11 (no
+executing oracle has CTR: every rule here is pinned to the chapter's
+tables):</p>
+<ul>
+<li><strong>The types</strong> (Table 29) come from the opcode, not from a
+register's value: a <code>jal</code> with <code>rd</code> = <code>ra</code> or
+<code>t0</code> is a direct call, <code>jalr</code> through <code>ra</code> /
+<code>t0</code> without linking one of them a return, <code>jalr ra, t0</code> a
+co-routine swap (a return and a call at once), <code>jalr zero, x</code> an
+indirect jump even when x is zero; <code>cm.jalt</code>, <code>cm.jt</code> and
+<code>cm.popret</code> are a call, a jump and a return.  A record is written
+when the instruction retires, in the mode that executed it.</li>
+<li><strong>Traps and trap returns</strong> (Table 26) cross modes.  Between two
+enabled modes a trap is recorded whole; from a disabled mode into an enabled
+one its source PC is 0 (the handler learns that it was entered, not from
+where); from an enabled mode into a disabled one — an <em>external</em> trap —
+it is recorded only if the target mode's MTE / STE (and those of every mode
+in between, Table 27) allow it, with target PC 0.  A trap return into a
+disabled mode keeps its source and hides its target.  Nothing in Debug Mode is
+recorded.</li>
+<li><strong>The guest</strong>: with V = 1 <code>vsctrctl</code> decides which of
+VS / VU record and which types; on a trap between the guest and the host the
+enables come from both registers, the other fields from
+<code>vsctrctl</code>.</li>
+<li><strong>The buffer</strong> is circular: the write pointer (WRPTR) names the next
+physical entry; logical entry x is physical (WRPTR - x - 1) mod depth.  With
+RASEMU a return decrements WRPTR and clears that entry's valid bit, so the
+buffer holds the current call stack; every type but calls, returns and swaps is
+left out.</li>
+<li><strong>Cycles</strong>: a 27-bit counter counts the cycles CTR is active (the
+mode enabled, not frozen); each record stores it as CC — below 4096 exactly,
+above as a 4-bit exponent and a 12-bit mantissa — and restarts it.  The first
+record after a write of <code>xctrctl</code> or <code>sctrclr</code> says its
+count is not valid (CCV = 0).  eMIPS's harts predict no branch: MISP is
+always 0.</li>
+<li><strong>Access</strong>: S-mode reaches the CTR CSRs and entries only while
+<code>mstateen0</code> bit 54 is 1 (illegal otherwise), a guest only while
+<code>hstateen0</code> bit 54 is 1 too (a virtual-instruction exception); a
+guest never reaches <code>sctrdepth</code>.</li>
+</ul>
+<p>The debugger's <code>ctr</code> and the register pane's Debug tab list the
+records youngest first, with their types and cycle counts.  Lab 98 reads them
+in a trap handler.</p>
+<h3 id="bf16-inside">BF16 inside</h3>
+<p>What <a href="02-writing-programs.html#240-risc-v-bf16-brain-floating-point">Phase
+2, 2.40</a>'s instructions compute (the unprivileged manual's BF16 chapters;
+Spike checks every value class in every rounding mode):</p>
+<ul>
+<li><strong>Rounding.</strong>  <code>fcvt.bf16.s</code> keeps the exponent and rounds the
+23-bit fraction to 7 bits by <code>rm</code> (or <code>frm</code> when it is dyn): a
+tie goes to the even BF16, the flags are binary32's — NX when bits were lost,
+OF when the rounded value is beyond the largest BF16 (with RTZ / RDN / RUP
+the largest finite value instead of infinity), UF for a tiny result.  A
+signaling NaN raises NV; every NaN becomes the canonical one,
+<code>0x7FC0</code>.  <code>fcvt.s.bf16</code> only appends zeros: exact, never a
+flag but NV.</li>
+<li><strong>NaN-boxing</strong> (21.2): a BF16 occupies bits 15:0 of an f register
+whose upper bits are all ones; an operand that is not so boxed (a single,
+say) reads as the canonical NaN.  <code>flh</code> boxes what it loads,
+<code>fmv.x.h</code> sign-extends bits 15:0 into an x register.</li>
+<li><strong>Vectors</strong> need SEW = 16 (any other SEW is an illegal
+instruction) and single precision in the vector unit (Zve32f).
+<code>vfwmaccbf16</code> widens both BF16 operands to binary32 first — exactly:
+their product has at most 16 significant bits — then does one fused
+multiply-add in binary32 with <code>frm</code>.</li>
+</ul>
+<p>The register pane's FPU tab shows a boxed 16-bit value as a half; the
+checks name the BF16 reading <code>$fN.bf</code>.  Lab 99 converts some numbers.</p>
 <h3 id="instruction-trace-e-trace-and-n-trace">Instruction trace: E-Trace and N-Trace</h3>
 <p>A hart has an instruction trace too, the RISC-V way (the Efficient Trace
 specification 2.0, N-Trace 1.0, the Trace Control Interface 1.0 and the
@@ -6153,6 +6314,170 @@ compares <code>p</code> with <code>a</code> and says <code>+</code>.  Fixed, it 
 'lbuu'  [strcmp: lbuu  $t0, 0($a0)]  (included at line 25)</code>: the library's own
 line, and the program's line 25 — the <code>.include</code> — which the window marks
 (double-click it to see the library).</p>
+</details>
+<h3 id="lab-96--a-handler-that-faults-too-early">Lab 96 — A handler that faults too early</h3>
+<p><a href="labs/rv_dbltrp.asm"><code>labs/rv_dbltrp.asm</code></a> delegates illegal
+instructions to S-mode, turns on Ssdbltrp (<code>menvcfg.DTE</code>) and runs
+<code>smain</code> in S-mode, whose <code>unimp</code> traps into <code>strap</code>.
+The handler should save what it needs, clear SDT and only then do its work —
+but its first instruction reads <code>mhartid</code>.  It prints <code>M handler:
+mcause 16, mtval2 2, at strap + 0</code>.  (1) Explain each number.  Where are the
+first trap's <code>sepc</code> and <code>scause</code> now?  (2) Replace the
+<code>csrs menvcfg, t0</code> with <code>nop</code> and run with <code>--steps
+300</code>.  What happens, and why can nothing recover?  (3) Read
+<code>sscratch</code> instead of <code>mhartid</code>: what does it print now?  Why
+does the handler clear SDT itself, when SRET clears it anyway?  (4) Put an
+<code>ebreak</code> at the start of <code>mtrap</code>.  What does eMIPS say, and
+what would a hart with Smrnmi do?  (5) Why can <code>medeleg</code> not delegate
+cause 16?</p>
+<details>
+<summary>Answer</summary>
+<p>(1) <code>csrr t1, mhartid</code> is illegal in S-mode (cause 2); it would trap
+into S-mode while SDT was still 1 from the first trap, so it became the
+double-trap exception into M-mode: <code>mcause</code> 16, <code>mtval2</code> 2
+(the cause it replaced), <code>mepc</code> = the <code>csrr</code> at
+<code>strap</code> + 0.  <code>sepc</code> / <code>scause</code> still hold the first
+trap (<code>smain</code>'s <code>unimp</code>, cause 2): M-mode could report both,
+or hand the problem to the OS's critical-error handler.  (2) It prints nothing
+and spins: without DTE the second trap goes to <code>strap</code> again, writes
+<code>sepc</code> = <code>strap</code> over the first trap's, and the same
+<code>csrr</code> traps again — forever.  The address of the program's
+<code>unimp</code> is gone, so not even a smarter handler could return there.
+(3) <code>S handler: scause 2</code>, then the program ends normally.  SDT = 1
+protects only the handler's first instructions; once <code>sepc</code> and the
+rest are saved (this handler keeps them in the CSRs: it does nothing that could
+trap) a nested trap — a page fault while it copies a buffer, say — is an
+ordinary trap again, and clearing SDT allows it.  SRET's clear is for the next
+trap.  (4) <code>critical error at 0x...: breakpoint while mstatus.MDT = 1</code>:
+the M-mode handler trapped before clearing MDT, and with no RNMI handler the
+hart stops in the critical-error state — nothing changed, the PC on the
+<code>ebreak</code>.  With Smrnmi and <code>mnstatus.NMIE</code> = 1 the RNMI
+handler would take it (<code>mncause</code> 3, <code>mnepc</code> the
+<code>ebreak</code>).  (5) The double trap says S-mode's handler could not take a
+trap; delivering it to that handler again would repeat (2).  So bit 16 of
+<code>medeleg</code> is read-only 0, and M-mode always gets it.</p>
+</details>
+<h3 id="lab-97--tagged-pointers-and-a-use-after-free">Lab 97 — Tagged pointers and a use-after-free</h3>
+<p><a href="labs/rv_tags.asm"><code>labs/rv_tags.asm</code></a> turns on pointer
+masking for M-mode (<code>mseccfg.PMM</code> = <code>10</code>: PMLEN 7).
+<code>alloc</code> returns a pointer to a 16-byte block with a 7-bit tag in
+bits 63:57 and writes the same tag into a tag table; <code>check</code>
+compares a pointer's tag with its block's, as a memory checker would;
+<code>free</code> gives the block a new tag.  It prints <code>value 5</code>, then
+<code>tag mismatch: pointer tag 1, memory tag 2</code>.  (1) Explain both lines:
+why could <code>sw</code> and <code>lw</code> use the tagged pointer directly?  (2)
+Replace the <code>csrs mseccfg, t0</code> with <code>nop</code>.  What happens (run
+with <code>--exceptions stop</code>), and what is the faulting address?  (3)
+Why does <code>check</code> strip the tag itself (the <code>slli</code> /
+<code>srli</code> by 7) when the loads do not need that?  (4) Write
+<code>11</code> instead (<code>li t0, 3</code>): does the program still work, and
+how many tag bits could it use now?  (5) Under Sv39 in S-mode the same masking
+would sign-extend from bit 56.  Why is that the right choice for virtual
+addresses?</p>
+<details>
+<summary>Answer</summary>
+<p>(1) With PMLEN 7 every explicit access in M-mode replaces bits 63:57 of its
+address with zeros (M-mode addresses are physical), so <code>0x02000000_1001xxxx</code>
+reaches the block at <code>0x1001xxxx</code>: the store and the load see 5.  The
+first <code>check</code> finds tag 1 in both the pointer and the table;
+<code>free</code> retags the block with 2, so the second <code>check</code> — a
+use of the stale pointer — finds 1 against 2 and reports it before the
+<code>lw</code> could read freed memory.  (2) <code>RVException: store/AMO access
+fault at 0x400010</code>: the first <code>sw</code>.  Unmasked, the tagged
+address has bit 57 set — beyond the hart's 56-bit physical space — so the
+access faults, and <code>mtval</code> holds the whole tagged address.  (3) Masking
+applies to the addresses of accesses only, never to register values: the
+pointer arithmetic in <code>check</code> sees all 64 bits, tag included, so it
+must remove the tag before computing the block number.  (4) Yes, the same two
+lines: PMLEN 16 ignores bits 63:48, which include 63:57.  A checker could now
+use up to 16-bit tags (bits 63:48) — or keep 7 and leave 55:48 for something
+else.  (5) Virtual addresses are valid only when their unused top bits copy
+the highest used one (kernel addresses have ones there, user addresses zeros);
+copying bit 56 keeps a tagged pointer of either kind canonical, where zeros
+would turn every kernel pointer into a user one.</p>
+</details>
+<h3 id="lab-98--what-led-to-the-crash">Lab 98 — What led to the crash</h3>
+<p><a href="labs/rv_ctr.asm"><code>labs/rv_ctr.asm</code></a> records M-mode's
+control transfers (<code>mctrctl.M</code>) while <code>main</code> calls
+<code>walk</code> for each entry of a list of handlers; <code>walk</code> jumps
+to the handler through a register, and the third entry points at code that is
+no handler (an illegal instruction).  The trap handler freezes CTR and prints
+the six youngest records — each record's type and its source PC as an offset
+from <code>main</code>:</p>
+<pre><code class="language-console">$ python3 -m emips run docs/guide/labs/rv_ctr.asm
+type 1 from main+60
+type 10 from main+50
+type 9 from main+34
+type 5 from main+42
+type 13 from main+58
+type 10 from main+50
+...</code></pre>
+<p>(1) Tell the story the six records tell, youngest first.  (2) Change the
+handler's first <code>li t0, 1</code> to <code>li t0, 0</code>, so it no longer
+freezes CTR.  What does it print, and why?  (3) Turn on RAS emulation instead:
+<code>li t0, 0x84</code> (M | RASEMU) in <code>main</code>.  What is left in the
+buffer, and what does it amount to?  (4) If only S-mode were enabled and this
+crash happened in U-mode, what would the exception's record hold?</p>
+<details>
+<summary>Answer</summary>
+<p>(1) Entry 0: the illegal-instruction exception (type 1) at main+60 —
+<code>bad</code>.  It was reached by an indirect jump (10) at main+50, the
+<code>jr t1</code> in <code>walk</code>, called (9) from main+34, the <code>jal
+walk</code> of the loop.  Before that the loop's <code>bnez</code> at main+42 was
+taken (5), and before that the second handler returned (13: its
+<code>ret</code> at main+58) to <code>walk</code>'s caller after <code>walk</code>
+had jumped to it (10 at main+50 again).  So: the third iteration's call to
+<code>walk</code> jumped through <code>t1</code> to <code>bad</code>.  (2) Six
+times <code>type 1 from main+60</code>: without FROZEN every taken
+<code>blt</code> of the printing loop is a new record at logical entry 0,
+pushing the history down by one — the loop reads entry k after k new records,
+which is always the exception.  Freeze first, read after.  (3) <code>type 9 from
+main+36</code>, then empty entries (type 0, source 0: their valid bit is 0;
+<code>li t0, 0x84</code> is two bytes longer than <code>li t0, 4</code>, so the
+offsets moved).  RAS emulation records only calls; each return pops its call
+and jumps / branches / traps are left out, so what remains is the call stack
+at the crash: <code>main</code> called <code>walk</code>.  (4) Its target (the
+handler in S-mode) but source PC 0: a trap from a disabled mode (U) into an
+enabled one (S) is recorded without telling where it came from (Table 26).</p>
+</details>
+<h3 id="lab-99--a-float-with-half-the-bits">Lab 99 — A float with half the bits</h3>
+<p><a href="labs/rv_bf16.asm"><code>labs/rv_bf16.asm</code></a> converts seven
+single-precision values to BF16 (round to nearest even) and back, printing the
+BF16 bits, the value it stands for and whether the conversion was inexact:</p>
+<pre><code class="language-console">$ python3 -m emips run docs/guide/labs/rv_bf16.asm
+0x00004049 -&gt; 3.140625  inexact
+0x00003eab -&gt; 0.33398438  inexact
+0x00003f80 -&gt; 1.0  inexact
+0x00003f82 -&gt; 1.015625  inexact
+0x000047c3 -&gt; 99840.0  inexact
+0x00007f80 -&gt; Infinity  inexact
+0x00000000 -&gt; 0.0  inexact
+...</code></pre>
+<p>(1) How many decimal digits does BF16 keep — why is pi 3.140625 and 100000
+99840?  (2) Lines 3 and 4 both convert a value exactly half-way between two
+BF16 numbers.  Why does one go down and the other up?  (3) Change
+<code>rne</code> to <code>rtz</code>.  Which lines change, and what does the
+largest single become?  (4) Why does machine learning use BF16 rather than
+IEEE binary16, which has three more fraction bits?</p>
+<details>
+<summary>Answer</summary>
+<p>(1) 8 significant bits (7 stored + the hidden one): about 2.4 decimal digits.
+Pi = 1.5707… × 2: its significand rounded to 8 bits is 1.5703125, so 3.140625;
+100000 = 1.52587… × 2<sup>16</sup>, whose 8-bit neighbours are 99840 and 100352 —
+99840 is nearer.  (2) Ties go to the even result: 1 + 2<sup>-8</sup> lies
+between 1.0 (fraction 0000000, even) and 1.0078125 (0000001), so it goes down;
+1 + 3·2<sup>-8</sup> lies between 1.0078125 (odd) and 1.015625 (0000010, even),
+so it goes up.  (3) With <code>rtz</code> 1/3 becomes 0.33203125 (truncated),
+1 + 3·2<sup>-8</sup> 1.0078125, and the largest single 0x7F7F =
+3.3895314E38, BF16's largest finite value: rounding toward zero never
+overflows to infinity (and the conversion is not an overflow then: OF is set
+only when the rounded result is beyond the largest finite).  Pi and 100000
+round down either way.  (4) Range: binary16's 5-bit exponent overflows above
+65504 and gives up below 6·10<sup>-8</sup>, while gradients and activations
+span far more; BF16 has single precision's exponent, so converting to and from
+<code>float</code> never overflows and is a simple truncation or rounding of
+the low 16 bits — the precision lost matters less to training than the range
+kept.</p>
 </details>
 <hr>
 <nav class="pager" aria-label="Pages"><a href="index.html">Guide contents</a> · previous: <a href="04-command-line.html">Phase 4 — The command line</a> · next: <a href="06-reference.html">Phase 6 — Reference and troubleshooting</a></nav>

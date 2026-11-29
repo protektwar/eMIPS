@@ -1380,7 +1380,14 @@ included.</p>
 change applies the next time eMIPS starts.  Translations are files in
 <code>emips/gui/translations/</code> (Qt Linguist <code>.ts</code>); to start one, run
 <code>python3 tools/extract_gui_strings.py ro</code> (for Romanian) and fill in the
-translations with Qt Linguist or a text editor.</p>
+translations with Qt Linguist or a text editor.  Run it again after eMIPS changes: new
+texts are added, the translated ones kept.</p>
+<p>The same file translates <a href="https://protektwar.github.io/eMIPS/run/">eMIPS in
+the browser</a>: the tool collects the web page's texts too, and the page offers a
+<strong>Language</strong> box (next to the guide's link) as soon as a translation exists.
+It starts in your browser's language when there is a translation for it, and keeps your
+choice.  A text with <code>{name}</code> in it gets a value there (a file name, a count):
+keep the <code>{name}</code> in the translation, anywhere in it.</p>
 <h2 id="313-the-menus-item-by-item">3.13 The menus, item by item</h2>
 <p><strong>File</strong></p>
 <table>

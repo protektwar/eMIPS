@@ -451,6 +451,10 @@ class RVPipeline:
         interrupt — "flush" —, or WFI still sleeping — "wait"."""
         from .simrv import CAUSE_HALTREQ, INTERRUPT_NAMES
         m = self.m
+        if m.critical is not None and not m.debug_mode:    # (LF17: back from Debug Mode
+            m.critical_state()                  # into the critical-error state: cetrig)
+            ev.append(f"critical error before {s.text}: Debug Mode (dcsr.cetrig), flush")
+            return "flush"
         if m.halt_request and not m.debug_mode:
             m.halt_request = False
             m.pc = s.pc

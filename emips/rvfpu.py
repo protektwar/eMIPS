@@ -192,10 +192,10 @@ def operand_formats(name: str) -> dict[str, str]:
         return {"rd": last}
     if op in ("fcvt", "fcvtmod"):
         out = {}
-        if parts[1] in FMTS:
-            out["rd"] = parts[1]
-        if parts[2] in FMTS:
-            out["rs1"] = parts[2]
+        if parts[1] in FMTS or parts[1] == "bf16":
+            out["rd"] = "b" if parts[1] == "bf16" else parts[1]
+        if parts[2] in FMTS or parts[2] == "bf16":     # (LF21: "b" = BF16)
+            out["rs1"] = "b" if parts[2] == "bf16" else parts[2]
         return out
     if op in ("feq", "flt", "fle", "fleq", "fltq"):
         return {"rs1": last, "rs2": last}
@@ -544,6 +544,20 @@ def _executors() -> dict:
         _set(m, i.f["rd"], _s32(v))
         accrue(m, fl)
     ex["fcvtmod.w.d"] = fp(fcvtmod_w_d)
+
+    def bf16_from_s(m, i, pc):                  # (Zfbfmin: FCVT.BF16.S, rounded by rm)
+        rm = rounding(m, i)
+        v, fl = F.convert(get(m, i, "rs1", F.S), F.S, F.BF16, rm, nan2008=True)
+        put(m, i, "rd", _canon(v, F.BF16), F.BF16)
+        accrue(m, fl)
+    ex["fcvt.bf16.s"] = fp(bf16_from_s)
+
+    def s_from_bf16(m, i, pc):                  # (FCVT.S.BF16: exact; rm checked, Spike)
+        rm = rounding(m, i)
+        v, fl = F.convert(get(m, i, "rs1", F.BF16), F.BF16, F.S, rm, nan2008=True)
+        put(m, i, "rd", _canon(v, F.S), F.S)
+        accrue(m, fl)
+    ex["fcvt.s.bf16"] = fp(s_from_bf16)
 
     def _ea(m, i, size, store):
         addr = (_reg(m, i.f["rs1"]) + i.f["imm"]) & m.amask
